@@ -28,3 +28,7 @@ Thumbs.db
 # Temporary files
 *.log
 *.tmp
+
+# Generated local Flagsmith inventory
+inventory.json
+scan-report.json
