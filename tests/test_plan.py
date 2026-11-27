@@ -1,0 +1,295 @@
+"""Unit tests for FlagFree's deterministic plan generator (scripts/plan.py)."""
+
+from __future__ import annotations
+
+import copy
+import json
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+
+SCRIPTS_DIR = (
+    Path(__file__).resolve().parents[1] / ".agents" / "skills" / "flagfree" / "scripts"
+)
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+import guard  # noqa: E402
+import plan  # noqa: E402
+
+
+def _flagsmith_evidence(
+    *,
+    project_enabled: bool = False,
+    env_enabled: bool = False,
+    code_references: int = 0,
+    segment_overrides: int = 0,
+    identity_overrides: int = 0,
+) -> dict:
+    return {
+        "type": "flagsmith_state",
+        "project_feature_present": True,
+        "environment_flag_present": True,
+        "project_feature_enabled": project_enabled,
+        "environment_flag_enabled": env_enabled,
+        "code_references": code_references,
+        "segment_overrides": segment_overrides,
+        "identity_overrides": identity_overrides,
+        "lifecycle_stage": "stale",
+    }
+
+
+def _sample_classification_report(entries: list[dict]) -> dict:
+    counts = {"REMOVE": 0, "KEEP": 0, "REVIEW": 0, "UNKNOWN": 0}
+    for item in entries:
+        if item.get("classification") in counts:
+            counts[item["classification"]] += 1
+    return {
+        "schema_version": "0.1",
+        "classifications": entries,
+        "summary": counts,
+    }
+
+
+class PlanTests(unittest.TestCase):
+    """Test deterministic plan generation, guard compatibility, and safety rules."""
+
+    def test_valid_plan_with_remove_and_non_remove_flags(self) -> None:
+        report = _sample_classification_report(
+            [
+                {
+                    "flag_name": "show_demo_button",
+                    "classification": "KEEP",
+                    "retirement_intent": False,
+                    "reasons": ["Static reference found"],
+                    "evidence": [
+                        {
+                            "type": "static_source_reference",
+                            "file": "src/checkout.js",
+                            "line": 18,
+                            "column": 7,
+                            "method": "flagsmith.hasFeature",
+                            "snippet": 'if (flagsmith.hasFeature("show_demo_button")) {',
+                        },
+                        _flagsmith_evidence(project_enabled=False, env_enabled=True),
+                    ],
+                },
+                {
+                    "flag_name": "legacy_banner",
+                    "classification": "REMOVE",
+                    "retirement_intent": True,
+                    "reasons": ["Explicit intent and all checks passed"],
+                    "evidence": [
+                        _flagsmith_evidence(project_enabled=False, env_enabled=False)
+                    ],
+                },
+                {
+                    "flag_name": "mystery_flag",
+                    "classification": "UNKNOWN",
+                    "retirement_intent": False,
+                    "reasons": ["No references and no retirement intent"],
+                    "evidence": [_flagsmith_evidence()],
+                },
+            ]
+        )
+
+        generated = plan.build_cleanup_plan(report, "abc1234def5678")
+
+        self.assertEqual(generated["schema_version"], "1.0")
+        self.assertEqual(generated["base_commit"], "abc1234def5678")
+        self.assertEqual(len(generated["flags"]), 3)
+        self.assertEqual(len(generated["actions"]), 1)
+        self.assertEqual(generated["actions"][0]["flag_name"], "legacy_banner")
+        self.assertEqual(generated["actions"][0]["action_type"], "archive_flagsmith_feature")
+        self.assertEqual(generated["actions"][0]["code_edits"], [])
+        self.assertEqual(generated["summary"]["status"], "READY_FOR_APPROVAL")
+
+        # Preserves distinct project/env enabled booleans
+        show_demo = [f for f in generated["flags"] if f["flag_name"] == "show_demo_button"][0]
+        state_ev = [e for e in show_demo["evidence"] if e["type"] == "flagsmith_state"][0]
+        self.assertFalse(state_ev["project_feature_enabled"])
+        self.assertTrue(state_ev["environment_flag_enabled"])
+
+        # Passes guard schema validation cleanly
+        self.assertEqual(guard.validate_plan_schema(generated), generated)
+
+    def test_empty_plan_with_zero_remove_actions_explains_why(self) -> None:
+        report = _sample_classification_report(
+            [
+                {
+                    "flag_name": "show_demo_button",
+                    "classification": "KEEP",
+                    "retirement_intent": False,
+                    "reasons": ["Static reference found"],
+                    "evidence": [_flagsmith_evidence(project_enabled=False, env_enabled=True)],
+                }
+            ]
+        )
+
+        generated = plan.build_cleanup_plan(report, "5404fc8173c6cbaf2b7f42d8c1a13dc3e48ed183")
+
+        self.assertEqual(generated["actions"], [])
+        self.assertEqual(generated["summary"]["planned_actions"], 0)
+        self.assertEqual(generated["summary"]["status"], "NO_RETIREMENT_ACTIONS")
+        self.assertIn("show_demo_button=KEEP", generated["summary"]["explanation"])
+        guard.validate_plan_schema(generated)
+
+    def test_zero_flags_report_produces_valid_empty_plan(self) -> None:
+        report = _sample_classification_report([])
+        generated = plan.build_cleanup_plan(report, "5404fc8173c6cbaf2b7f42d8c1a13dc3e48ed183")
+        self.assertEqual(generated["flags"], [])
+        self.assertEqual(generated["actions"], [])
+        self.assertEqual(generated["summary"]["total_flags"], 0)
+        self.assertEqual(generated["summary"]["status"], "NO_RETIREMENT_ACTIONS")
+        guard.validate_plan_schema(generated)
+
+    def test_deterministic_output_and_digest_consistency_with_guard(self) -> None:
+        entry_a = {
+            "flag_name": "alpha_flag",
+            "classification": "REMOVE",
+            "retirement_intent": True,
+            "reasons": ["Clean removal"],
+            "evidence": [_flagsmith_evidence()],
+        }
+        entry_b = {
+            "flag_name": "zeta_flag",
+            "classification": "REVIEW",
+            "retirement_intent": False,
+            "reasons": ["Dynamic reference exists"],
+            "evidence": [_flagsmith_evidence()],
+        }
+
+        report_order_1 = _sample_classification_report([copy.deepcopy(entry_b), copy.deepcopy(entry_a)])
+        report_order_2 = _sample_classification_report([copy.deepcopy(entry_a), copy.deepcopy(entry_b)])
+
+        plan_1 = plan.build_cleanup_plan(report_order_1, "commit123")
+        plan_2 = plan.build_cleanup_plan(report_order_2, "commit123")
+
+        self.assertEqual(plan_1, plan_2)
+        self.assertEqual(
+            plan.calculate_plan_digest(plan_1),
+            guard.calculate_plan_digest(plan_2),
+        )
+        self.assertEqual(
+            guard.verify_approval(plan_1, plan.calculate_plan_digest(plan_1)),
+            plan.calculate_plan_digest(plan_1),
+        )
+
+    def test_reject_invalid_classification_and_missing_evidence_and_unsupported_version(self) -> None:
+        invalid_cls_report = _sample_classification_report(
+            [
+                {
+                    "flag_name": "bad_flag",
+                    "classification": "ARCHIVE_IMMEDIATELY",
+                    "retirement_intent": True,
+                    "reasons": ["Invalid"],
+                    "evidence": [_flagsmith_evidence()],
+                }
+            ]
+        )
+        with self.assertRaises(plan.PlanInputError):
+            plan.build_cleanup_plan(invalid_cls_report, "commit123")
+
+        missing_evidence_report = _sample_classification_report(
+            [
+                {
+                    "flag_name": "no_ev",
+                    "classification": "REMOVE",
+                    "retirement_intent": True,
+                    "reasons": ["Missing evidence"],
+                    "evidence": [],
+                }
+            ]
+        )
+        with self.assertRaises(plan.PlanInputError):
+            plan.build_cleanup_plan(missing_evidence_report, "commit123")
+
+        unsafe_remove_report = _sample_classification_report(
+            [
+                {
+                    "flag_name": "unsafe_remove",
+                    "classification": "REMOVE",
+                    "retirement_intent": True,
+                    "reasons": ["Tampered report with segment overrides"],
+                    "evidence": [_flagsmith_evidence(segment_overrides=2)],
+                }
+            ]
+        )
+        with self.assertRaises(plan.PlanGenerationError):
+            plan.build_cleanup_plan(unsafe_remove_report, "commit123")
+
+        bad_version_report = _sample_classification_report([])
+        bad_version_report["schema_version"] = "9.9"
+        with self.assertRaises(plan.PlanInputError):
+            plan.build_cleanup_plan(bad_version_report, "commit123")
+
+    def test_reject_malformed_input_and_cli_end_to_end_with_guard(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            bad_file = tmp_dir / "bad.json"
+            bad_file.write_text("{broken", encoding="utf-8")
+            with self.assertRaises(plan.PlanInputError):
+                plan.load_classification_report(bad_file)
+
+            report = _sample_classification_report(
+                [
+                    {
+                        "flag_name": "retire_me",
+                        "classification": "REMOVE",
+                        "retirement_intent": True,
+                        "reasons": ["Clean retirement candidate"],
+                        "evidence": [_flagsmith_evidence()],
+                    }
+                ]
+            )
+            cls_path = tmp_dir / "classification.json"
+            plan_path = tmp_dir / "plan.json"
+            cls_path.write_text(json.dumps(report), encoding="utf-8")
+
+            commit = "5404fc8173c6cbaf2b7f42d8c1a13dc3e48ed183"
+            exit_code = plan.main(
+                [
+                    "--classification",
+                    str(cls_path),
+                    "--base-commit",
+                    commit,
+                    "--output",
+                    str(plan_path),
+                ]
+            )
+            self.assertEqual(exit_code, 0)
+            self.assertTrue(plan_path.is_file())
+
+            loaded = guard.load_plan(plan_path)
+            digest = guard.calculate_plan_digest(loaded)
+            self.assertEqual(
+                guard.main(
+                    [
+                        "--plan",
+                        str(plan_path),
+                        "--verify-approval",
+                        digest,
+                        "--current-commit",
+                        commit,
+                    ]
+                ),
+                0,
+            )
+            self.assertEqual(
+                guard.main(
+                    [
+                        "--plan",
+                        str(plan_path),
+                        "--verify-approval",
+                        digest,
+                        "--current-commit",
+                        "stalecommit999",
+                    ]
+                ),
+                1,
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()

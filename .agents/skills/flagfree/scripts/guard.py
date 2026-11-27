@@ -1,13 +1,15 @@
 """FlagFree execution guard module.
 
-Provides read-only safety checks for cleanup plans prior to execution:
-- Load and validate cleanup plan JSON files.
+Provides read-only safety checks for canonical FlagFree cleanup plans:
+- Load and validate cleanup plan JSON files against the canonical v1.0 schema.
 - Compute deterministic SHA-256 digests using canonical JSON serialization.
 - Verify developer approval against the exact plan digest.
 - Reject stale plans whose recorded base commit does not match the current commit.
+- Reject unsupported schema versions, missing evidence, invalid classifications,
+  and unsafe or ambiguous actions.
 
-This module never modifies source files, calls Flagsmith, creates Git branches,
-or performs external write operations.
+This module never executes actions, modifies source files, calls Flagsmith,
+creates Git branches, or performs external write operations.
 """
 
 from __future__ import annotations
@@ -23,13 +25,26 @@ import sys
 from typing import Any
 
 # ---------------------------------------------------------------------------
-# Provisional Contract Configuration
+# Canonical Plan Contract Configuration (v1.0)
 # ---------------------------------------------------------------------------
-# IMPORTANT: The final cleanup plan JSON schema has NOT yet been agreed with
-# Member 1. All schema expectations are intentionally isolated here and in
-# `validate_plan_schema()` so they can be updated cleanly once finalized.
-PROVISIONAL_BASE_COMMIT_FIELD = "base_commit"
-PROVISIONAL_REQUIRED_FIELDS: tuple[str, ...] = (PROVISIONAL_BASE_COMMIT_FIELD,)
+SUPPORTED_SCHEMA_VERSIONS: frozenset[str] = frozenset({"1.0"})
+BASE_COMMIT_FIELD = "base_commit"
+
+VALID_CLASSIFICATIONS: frozenset[str] = frozenset(
+    {"REMOVE", "KEEP", "REVIEW", "UNKNOWN"}
+)
+ALLOWED_ACTION_TYPES: frozenset[str] = frozenset({"archive_flagsmith_feature"})
+VALID_PLAN_STATUSES: frozenset[str] = frozenset(
+    {"READY_FOR_APPROVAL", "NO_RETIREMENT_ACTIONS"}
+)
+
+REQUIRED_TOP_LEVEL_FIELDS: tuple[str, ...] = (
+    "schema_version",
+    "base_commit",
+    "flags",
+    "actions",
+    "summary",
+)
 
 _SHA256_HEX_PATTERN = re.compile(r"^[0-9a-fA-F]{64}$")
 
@@ -43,7 +58,7 @@ class PlanLoadError(GuardError):
 
 
 class PlanValidationError(GuardError):
-    """Raised when a cleanup plan fails structural or schema validation."""
+    """Raised when a cleanup plan fails structural or contract validation."""
 
 
 class DigestError(GuardError):
@@ -54,28 +69,283 @@ class StalePlanError(GuardError):
     """Raised when a plan's recorded base commit does not match the current commit."""
 
 
-def validate_plan_schema(
-    plan: Any,
-    *,
-    required_fields: Sequence[str] = PROVISIONAL_REQUIRED_FIELDS,
-) -> dict[str, Any]:
-    """Validate cleanup plan structure against the provisional contract.
+def _require_non_empty_str(value: Any, label: str) -> str:
+    """Ensure a value is a non-empty string."""
+    if not isinstance(value, str) or not value.strip():
+        raise PlanValidationError(f"{label} must be a non-empty string.")
+    return value
 
-    IMPORTANT: Schema rules are provisional pending final contract agreement
-    between Member 1 and Member 2. All schema assumptions are isolated in this
-    function; no other module function assumes additional plan fields or
-    operations.
+
+def _require_commit_str(value: Any, label: str) -> str:
+    """Ensure a commit identifier is a non-empty string without whitespace."""
+    if not isinstance(value, str) or not value.strip() or any(
+        ch.isspace() for ch in value
+    ):
+        raise PlanValidationError(
+            f"{label} must be a non-empty commit string without whitespace."
+        )
+    return value
+
+
+def _validate_flag_evidence(flag_name: str, evidence: Any) -> dict[str, Any]:
+    """Validate that a flag entry includes structured Flagsmith state evidence."""
+    if not isinstance(evidence, list) or not evidence:
+        raise PlanValidationError(
+            f"Flag {flag_name!r} must include a non-empty 'evidence' list."
+        )
+
+    flagsmith_states: list[dict[str, Any]] = []
+    for idx, item in enumerate(evidence):
+        if not isinstance(item, dict):
+            raise PlanValidationError(
+                f"Evidence item {idx} for flag {flag_name!r} must be a JSON object."
+            )
+        ev_type = item.get("type")
+        _require_non_empty_str(ev_type, f"evidence[{idx}].type for {flag_name!r}")
+        if ev_type == "flagsmith_state":
+            for key in (
+                "project_feature_present",
+                "environment_flag_present",
+                "project_feature_enabled",
+                "environment_flag_enabled",
+                "code_references",
+                "segment_overrides",
+                "identity_overrides",
+            ):
+                if key not in item:
+                    raise PlanValidationError(
+                        f"flagsmith_state evidence for {flag_name!r} is missing required field {key!r}."
+                    )
+            flagsmith_states.append(item)
+
+    if len(flagsmith_states) != 1:
+        raise PlanValidationError(
+            f"Flag {flag_name!r} must include exactly one 'flagsmith_state' evidence entry."
+        )
+
+    return flagsmith_states[0]
+
+
+def _validate_flag_entry(entry: Any, index: int) -> tuple[str, dict[str, Any]]:
+    """Validate a single entry in the plan's 'flags' list."""
+    if not isinstance(entry, dict):
+        raise PlanValidationError(f"flags[{index}] must be a JSON object.")
+
+    for req_key in (
+        "flag_name",
+        "classification",
+        "retirement_intent",
+        "reasons",
+        "evidence",
+    ):
+        if req_key not in entry:
+            raise PlanValidationError(
+                f"flags[{index}] is missing required field {req_key!r}."
+            )
+
+    flag_name = _require_non_empty_str(
+        entry["flag_name"], f"flags[{index}].flag_name"
+    )
+    classification = entry["classification"]
+    if classification not in VALID_CLASSIFICATIONS:
+        raise PlanValidationError(
+            f"Flag {flag_name!r} has invalid classification {classification!r}; "
+            f"expected one of {sorted(VALID_CLASSIFICATIONS)}."
+        )
+
+    retirement_intent = entry["retirement_intent"]
+    if not isinstance(retirement_intent, bool):
+        raise PlanValidationError(
+            f"Flag {flag_name!r} field 'retirement_intent' must be a boolean."
+        )
+
+    reasons = entry["reasons"]
+    if not isinstance(reasons, list) or not reasons or any(
+        not isinstance(r, str) or not r.strip() for r in reasons
+    ):
+        raise PlanValidationError(
+            f"Flag {flag_name!r} must include a non-empty list of reason strings."
+        )
+
+    flagsmith_state = _validate_flag_evidence(flag_name, entry["evidence"])
+
+    if classification == "REMOVE":
+        if not retirement_intent:
+            raise PlanValidationError(
+                f"Unsafe REMOVE classification for {flag_name!r}: retirement_intent must be true."
+            )
+        if not flagsmith_state["project_feature_present"] or not flagsmith_state[
+            "environment_flag_present"
+        ]:
+            raise PlanValidationError(
+                f"Unsafe REMOVE classification for {flag_name!r}: incomplete Flagsmith state."
+            )
+        if (
+            flagsmith_state["code_references"] != 0
+            or flagsmith_state["segment_overrides"] != 0
+            or flagsmith_state["identity_overrides"] != 0
+        ):
+            raise PlanValidationError(
+                f"Unsafe REMOVE classification for {flag_name!r}: Flagsmith overrides or code_references are nonzero."
+            )
+        for ev in entry["evidence"]:
+            if ev.get("type") in (
+                "static_source_reference",
+                "dynamic_source_reference",
+            ):
+                raise PlanValidationError(
+                    f"Unsafe REMOVE classification for {flag_name!r}: source reference evidence present ({ev.get('type')})."
+                )
+
+    return flag_name, entry
+
+
+def _validate_action_entry(
+    action: Any,
+    index: int,
+    flags_by_name: Mapping[str, Mapping[str, Any]],
+) -> tuple[str, str]:
+    """Validate an explicit proposed action against safety invariants."""
+    if not isinstance(action, dict):
+        raise PlanValidationError(f"actions[{index}] must be a JSON object.")
+
+    for req_key in (
+        "flag_name",
+        "action_type",
+        "target_classification",
+        "requires_separate_archival_approval",
+        "code_edits",
+        "description",
+    ):
+        if req_key not in action:
+            raise PlanValidationError(
+                f"actions[{index}] is missing required field {req_key!r}."
+            )
+
+    flag_name = _require_non_empty_str(
+        action["flag_name"], f"actions[{index}].flag_name"
+    )
+    action_type = action["action_type"]
+    if action_type not in ALLOWED_ACTION_TYPES:
+        raise PlanValidationError(
+            f"Unsafe or unsupported action_type {action_type!r} for flag {flag_name!r}; "
+            f"allowed types: {sorted(ALLOWED_ACTION_TYPES)}."
+        )
+
+    if flag_name not in flags_by_name:
+        raise PlanValidationError(
+            f"Action for unknown flag {flag_name!r}: flag is absent from 'flags'."
+        )
+
+    flag_classification = flags_by_name[flag_name]["classification"]
+    if flag_classification != "REMOVE":
+        raise PlanValidationError(
+            f"Unsafe action for {flag_name!r}: cannot target flag classified as "
+            f"{flag_classification!r} (only 'REMOVE' is eligible)."
+        )
+
+    if action["target_classification"] != "REMOVE":
+        raise PlanValidationError(
+            f"Action target_classification for {flag_name!r} must be 'REMOVE', "
+            f"got {action['target_classification']!r}."
+        )
+
+    if action["requires_separate_archival_approval"] is not True:
+        raise PlanValidationError(
+            f"Unsafe action for {flag_name!r}: requires_separate_archival_approval must be true."
+        )
+
+    code_edits = action["code_edits"]
+    if not isinstance(code_edits, list) or len(code_edits) != 0:
+        raise PlanValidationError(
+            f"Unsafe or unverified code_edits for {flag_name!r}: v1.0 requires an empty code_edits list."
+        )
+
+    _require_non_empty_str(action["description"], f"actions[{index}].description")
+    return flag_name, action_type
+
+
+def _validate_summary(
+    summary: Any,
+    flags_by_name: Mapping[str, Mapping[str, Any]],
+    actions: Sequence[Any],
+) -> None:
+    """Validate plan summary counts and explanation consistency."""
+    if not isinstance(summary, dict):
+        raise PlanValidationError("'summary' must be a JSON object.")
+
+    for req_key in (
+        "total_flags",
+        "remove_candidates",
+        "planned_actions",
+        "counts_by_classification",
+        "status",
+        "explanation",
+    ):
+        if req_key not in summary:
+            raise PlanValidationError(
+                f"'summary' is missing required field {req_key!r}."
+            )
+
+    if summary["status"] not in VALID_PLAN_STATUSES:
+        raise PlanValidationError(
+            f"Invalid summary.status {summary['status']!r}; "
+            f"expected one of {sorted(VALID_PLAN_STATUSES)}."
+        )
+    _require_non_empty_str(summary["explanation"], "summary.explanation")
+
+    expected_counts = {label: 0 for label in VALID_CLASSIFICATIONS}
+    for flag_entry in flags_by_name.values():
+        expected_counts[flag_entry["classification"]] += 1
+
+    if summary["total_flags"] != len(flags_by_name):
+        raise PlanValidationError(
+            f"summary.total_flags ({summary['total_flags']}) does not match "
+            f"flag count ({len(flags_by_name)})."
+        )
+    if summary["remove_candidates"] != expected_counts["REMOVE"]:
+        raise PlanValidationError(
+            f"summary.remove_candidates ({summary['remove_candidates']}) does not match "
+            f"REMOVE count ({expected_counts['REMOVE']})."
+        )
+    if summary["planned_actions"] != len(actions):
+        raise PlanValidationError(
+            f"summary.planned_actions ({summary['planned_actions']}) does not match "
+            f"action count ({len(actions)})."
+        )
+
+    counts = summary["counts_by_classification"]
+    if not isinstance(counts, dict):
+        raise PlanValidationError("summary.counts_by_classification must be a JSON object.")
+    for label in VALID_CLASSIFICATIONS:
+        if counts.get(label) != expected_counts[label]:
+            raise PlanValidationError(
+                f"summary.counts_by_classification[{label!r}] ({counts.get(label)!r}) "
+                f"does not match actual count ({expected_counts[label]})."
+            )
+
+    expected_status = (
+        "READY_FOR_APPROVAL" if len(actions) > 0 else "NO_RETIREMENT_ACTIONS"
+    )
+    if summary["status"] != expected_status:
+        raise PlanValidationError(
+            f"summary.status {summary['status']!r} is inconsistent with planned_actions={len(actions)} "
+            f"(expected {expected_status!r})."
+        )
+
+
+def validate_plan_schema(plan: Any) -> dict[str, Any]:
+    """Validate a cleanup plan against the canonical v1.0 FlagFree plan contract.
 
     Args:
         plan: Parsed JSON data representing a cleanup plan.
-        required_fields: Provisional field names that must exist and be non-empty.
 
     Returns:
         The validated plan dictionary (unmutated).
 
     Raises:
-        PlanValidationError: If the plan is not a non-empty JSON object or is
-            missing required provisional fields.
+        PlanValidationError: If any structural, version, evidence, or safety
+            invariant is violated.
     """
     if not isinstance(plan, dict):
         raise PlanValidationError(
@@ -84,31 +354,46 @@ def validate_plan_schema(
     if not plan:
         raise PlanValidationError("Cleanup plan JSON object must not be empty.")
 
-    missing_fields = [field for field in required_fields if field not in plan]
-    if missing_fields:
+    missing = [field for field in REQUIRED_TOP_LEVEL_FIELDS if field not in plan]
+    if missing:
         raise PlanValidationError(
-            "Cleanup plan is missing required provisional field(s): "
-            + ", ".join(missing_fields)
+            "Cleanup plan is missing required field(s): " + ", ".join(missing)
         )
 
-    for field in required_fields:
-        value = plan[field]
-        if value is None:
-            raise PlanValidationError(
-                f"Provisional field {field!r} must not be null."
-            )
-        if isinstance(value, str) and not value.strip():
-            raise PlanValidationError(
-                f"Provisional field {field!r} must not be empty."
-            )
+    schema_version = plan["schema_version"]
+    if not isinstance(schema_version, str) or schema_version not in SUPPORTED_SCHEMA_VERSIONS:
+        raise PlanValidationError(
+            f"Unsupported plan schema_version {schema_version!r}; "
+            f"supported versions: {sorted(SUPPORTED_SCHEMA_VERSIONS)}."
+        )
 
-    if PROVISIONAL_BASE_COMMIT_FIELD in required_fields:
-        base_commit = plan[PROVISIONAL_BASE_COMMIT_FIELD]
-        if not isinstance(base_commit, str) or any(ch.isspace() for ch in base_commit):
+    _require_commit_str(plan[BASE_COMMIT_FIELD], BASE_COMMIT_FIELD)
+
+    raw_flags = plan["flags"]
+    if not isinstance(raw_flags, list):
+        raise PlanValidationError("'flags' must be a JSON list.")
+
+    flags_by_name: dict[str, dict[str, Any]] = {}
+    for idx, entry in enumerate(raw_flags):
+        flag_name, validated_entry = _validate_flag_entry(entry, idx)
+        if flag_name in flags_by_name:
+            raise PlanValidationError(f"Duplicate flag entry {flag_name!r} in 'flags'.")
+        flags_by_name[flag_name] = validated_entry
+
+    raw_actions = plan["actions"]
+    if not isinstance(raw_actions, list):
+        raise PlanValidationError("'actions' must be a JSON list.")
+
+    seen_actions: set[tuple[str, str]] = set()
+    for idx, action in enumerate(raw_actions):
+        action_key = _validate_action_entry(action, idx, flags_by_name)
+        if action_key in seen_actions:
             raise PlanValidationError(
-                f"Provisional field {PROVISIONAL_BASE_COMMIT_FIELD!r} must be a "
-                "non-empty commit string without whitespace."
+                f"Duplicate action {action_key[1]!r} for flag {action_key[0]!r}."
             )
+        seen_actions.add(action_key)
+
+    _validate_summary(plan["summary"], flags_by_name, raw_actions)
 
     return plan
 
@@ -118,19 +403,7 @@ def load_plan(
     *,
     validate_schema: bool = True,
 ) -> dict[str, Any]:
-    """Load a cleanup plan from a UTF-8 JSON file and validate it.
-
-    Args:
-        plan_path: Path to the JSON plan file.
-        validate_schema: When True (default), validate provisional plan schema.
-
-    Returns:
-        Parsed cleanup plan dictionary.
-
-    Raises:
-        PlanLoadError: If the file does not exist, is empty, or is invalid JSON.
-        PlanValidationError: If the parsed JSON is not a valid plan object.
-    """
+    """Load a cleanup plan from a UTF-8 JSON file and validate it."""
     path = Path(plan_path)
     if not path.exists():
         raise PlanLoadError(f"Plan file does not exist: {path}")
@@ -169,11 +442,7 @@ def load_plan(
 
 
 def canonicalize_plan(plan: Mapping[str, Any]) -> bytes:
-    """Serialize a plan mapping into canonical UTF-8 JSON bytes without mutation.
-
-    Canonical form uses sorted keys, compact separators ``(',', ':')``, UTF-8
-    encoding, and rejects non-standard JSON floats (NaN/Infinity).
-    """
+    """Serialize a plan mapping into canonical UTF-8 JSON bytes without mutation."""
     if not isinstance(plan, Mapping):
         raise PlanValidationError(
             f"Cleanup plan must be a JSON object, got {type(plan).__name__}."
@@ -218,18 +487,7 @@ def validate_digest_format(digest: Any) -> str:
 
 
 def verify_approval(plan: Mapping[str, Any], approval_digest: str) -> str:
-    """Verify that a developer-provided approval digest matches the plan digest.
-
-    Args:
-        plan: Cleanup plan dictionary (not mutated).
-        approval_digest: 64-character SHA-256 hex digest approved by the user.
-
-    Returns:
-        The verified lowercase SHA-256 hex digest.
-
-    Raises:
-        DigestError: If the digest is malformed or does not match the plan.
-    """
+    """Verify that a developer-provided approval digest matches the plan digest."""
     expected = validate_digest_format(approval_digest)
     actual = calculate_plan_digest(plan)
 
@@ -245,22 +503,9 @@ def verify_base_commit(
     plan: Mapping[str, Any],
     current_commit: str,
     *,
-    commit_field: str = PROVISIONAL_BASE_COMMIT_FIELD,
+    commit_field: str = BASE_COMMIT_FIELD,
 ) -> str:
-    """Verify that the plan's recorded base commit matches the current commit.
-
-    Args:
-        plan: Cleanup plan dictionary.
-        current_commit: Current Git commit identifier of the repository.
-        commit_field: Provisional plan key storing the recorded base commit.
-
-    Returns:
-        The matching base commit string from the plan.
-
-    Raises:
-        PlanValidationError: If the plan lacks a valid base commit value.
-        StalePlanError: If `current_commit` is invalid or differs from the plan.
-    """
+    """Verify that the plan's recorded base commit matches the current commit."""
     if not isinstance(current_commit, str) or not current_commit.strip() or any(
         ch.isspace() for ch in current_commit
     ):
@@ -270,7 +515,7 @@ def verify_base_commit(
 
     if not isinstance(plan, Mapping) or commit_field not in plan:
         raise PlanValidationError(
-            f"Cleanup plan is missing provisional commit field {commit_field!r}."
+            f"Cleanup plan is missing commit field {commit_field!r}."
         )
 
     plan_commit = plan[commit_field]
@@ -314,7 +559,7 @@ def guard_plan(
     return {
         "plan": plan,
         "digest": digest,
-        "base_commit": plan[PROVISIONAL_BASE_COMMIT_FIELD],
+        "base_commit": plan[BASE_COMMIT_FIELD],
         "approved": approved,
         "fresh": fresh,
     }
@@ -325,8 +570,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="guard.py",
         description=(
-            "FlagFree execution guard: calculate canonical SHA-256 plan digests, "
-            "verify explicit approvals, and reject stale plans."
+            "FlagFree execution guard: validate canonical cleanup plans, "
+            "calculate SHA-256 digests, verify approvals, and reject stale plans."
         ),
     )
     parser.add_argument(

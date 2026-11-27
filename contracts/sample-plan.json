@@ -1,4 +1,79 @@
 {
-  "_status": "placeholder",
-  "_note": "Do not treat this as the final schema. Pending contract agreement between Member 1 and Member 2."
+  "schema_version": "1.0",
+  "base_commit": "5404fc8173c6cbaf2b7f42d8c1a13dc3e48ed183",
+  "flags": [
+    {
+      "flag_name": "legacy_promo_banner",
+      "classification": "REMOVE",
+      "retirement_intent": true,
+      "reasons": [
+        "Explicit developer retirement intent provided and all v1 safety checks passed (0 static references, 0 unresolved dynamic references, code_references=0, segment_overrides=0, identity_overrides=0)."
+      ],
+      "evidence": [
+        {
+          "type": "flagsmith_state",
+          "project_feature_present": true,
+          "environment_flag_present": true,
+          "project_feature_enabled": false,
+          "environment_flag_enabled": false,
+          "code_references": 0,
+          "segment_overrides": 0,
+          "identity_overrides": 0,
+          "lifecycle_stage": "stale"
+        }
+      ]
+    },
+    {
+      "flag_name": "show_demo_button",
+      "classification": "KEEP",
+      "retirement_intent": false,
+      "reasons": [
+        "Found 1 static source reference(s) for 'show_demo_button'."
+      ],
+      "evidence": [
+        {
+          "type": "static_source_reference",
+          "file": "src/checkout.js",
+          "line": 18,
+          "column": 7,
+          "method": "flagsmith.hasFeature",
+          "snippet": "if (flagsmith.hasFeature(\"show_demo_button\")) {"
+        },
+        {
+          "type": "flagsmith_state",
+          "project_feature_present": true,
+          "environment_flag_present": true,
+          "project_feature_enabled": false,
+          "environment_flag_enabled": true,
+          "code_references": 0,
+          "segment_overrides": 0,
+          "identity_overrides": 0,
+          "lifecycle_stage": "new"
+        }
+      ]
+    }
+  ],
+  "actions": [
+    {
+      "flag_name": "legacy_promo_banner",
+      "action_type": "archive_flagsmith_feature",
+      "target_classification": "REMOVE",
+      "requires_separate_archival_approval": true,
+      "code_edits": [],
+      "description": "Archive Flagsmith feature 'legacy_promo_banner' after explicit plan approval, PR verification/merge (if applicable), and separate post-merge archival approval."
+    }
+  ],
+  "summary": {
+    "total_flags": 2,
+    "remove_candidates": 1,
+    "planned_actions": 1,
+    "counts_by_classification": {
+      "REMOVE": 1,
+      "KEEP": 1,
+      "REVIEW": 0,
+      "UNKNOWN": 0
+    },
+    "status": "READY_FOR_APPROVAL",
+    "explanation": "Planned 1 explicit Flagsmith archival action(s) for verified REMOVE candidate(s): legacy_promo_banner. Excluded non-REMOVE flags: show_demo_button=KEEP."
+  }
 }
