@@ -585,6 +585,7 @@ def inspect_pr_status(
         "merged_at": item.get("mergedAt"),
         "closed_at": item.get("closedAt"),
         "merge_commit": item.get("mergeCommit"),
+        "body": item.get("body") or "",
     }
 
 

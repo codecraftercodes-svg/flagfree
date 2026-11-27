@@ -16,4 +16,9 @@
    - Verifies `gh auth status`, repository `origin`, clean working tree (only approved modified files), `apply_report['status'] == 'APPLIED'`, `verify_report['outcome'] == 'PASS'`, and checks `gh pr list` for duplicate open or closed-unmerged PRs.
    - Creates a dedicated `flagfree/...` branch (never `main`/`master`), stages only approved files (`git add -- <files>`, never `git add .`), inspects `git diff --cached --name-only`, commits, pushes without `--force`, and creates a PR via `gh pr create --body-file -` (never auto-merges).
    - Tracks PR state (`OPEN`, `MERGED`, `CLOSED_UNMERGED`) via `inspect_pr_status()` (`gh pr view`).
-9. **Separate Post-Merge Archival (`archive.py`, `audit.py`)**: Confirm `MERGED` PR state, obtain a **separate** post-merge archival approval (distinct from code-application approval), execute `flagsmith feature update <feature> --archive --no-input`, verify via `flagsmith feature list --include-archived --json`, and log all steps.
+9. **Separate Post-Merge Archival & Verification (`archive.py`)**:
+   - Confirm `MERGED` PR state (`normalized_state == "MERGED"`), PR repository, branch, and transformation digest match.
+   - Verify all 13 pre-archive checks (v1.1 plan schema, distinct separate archival approval, matching target identity, feature ID/name, not already archived, zero overrides, unchanged state, zero static/dynamic source references).
+   - Execute ONLY `flagsmith feature update <feature> --archive` (never `feature delete`, `--yes`, or `--no-input`).
+   - Re-fetch `flagsmith feature list --json` and `flagsmith feature list --include-archived --json` to confirm `PASS`, `FAIL`, or `REVIEW`. Never auto-unarchive on failure.
+10. **Tamper-Evident Audit Logging (`audit.py`)**: Append secret-redacted, SHA-256 hash-chained JSONL events for all outcomes and verify chain integrity via `audit.py --verify`.
