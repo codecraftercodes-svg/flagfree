@@ -156,6 +156,67 @@ class AuditTests(unittest.TestCase):
             self.assertEqual(event["details"]["safe_note"], "retained metadata")
             self.assertTrue(audit.verify_audit_chain(log_path)["valid"])
 
+    def test_external_checkpoint_verification_and_truncation_detection(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            log_path = tmp_dir / "audit.jsonl"
+            cp_path = tmp_dir / "audit.checkpoint.json"
+
+            audit.append_audit_event(
+                log_path,
+                event_type="PLAN_GENERATED",
+                result="SUCCESS",
+                checkpoint_path=cp_path,
+            )
+            e1 = audit.append_audit_event(
+                log_path,
+                event_type="FLAGSMITH_FEATURE_ARCHIVED",
+                result="SUCCESS",
+                checkpoint_path=cp_path,
+            )
+
+            cp_raw = cp_path.read_text(encoding="utf-8")
+            self.assertNotIn("api_key", cp_raw)
+            self.assertNotIn("token", cp_raw)
+
+            status = audit.verify_audit_chain(log_path, checkpoint_path=cp_path)
+            self.assertTrue(status["valid"])
+            self.assertTrue(status["checkpoint_verified"])
+            self.assertEqual(status["checkpoint_event_count"], 2)
+            self.assertEqual(
+                audit.main(
+                    [
+                        "--audit-log",
+                        str(log_path),
+                        "--checkpoint",
+                        str(cp_path),
+                        "--verify",
+                    ]
+                ),
+                0,
+            )
+
+            # Truncate trailing event -> detected against external checkpoint!
+            lines = log_path.read_text(encoding="utf-8").splitlines()
+            log_path.write_text(lines[0] + "\n", encoding="utf-8")
+            with self.assertRaises(audit.AuditIntegrityError):
+                audit.verify_audit_chain(log_path, checkpoint_path=cp_path)
+
+            # Delete entire log -> also detected against external checkpoint!
+            log_path.unlink()
+            with self.assertRaises(audit.AuditIntegrityError):
+                audit.verify_audit_chain(log_path, checkpoint_path=cp_path)
+
+            # Recreate a different 2-event log -> prefix head_hash mismatch detected!
+            audit.append_audit_event(log_path, event_type="FAKE_0", result="SUCCESS")
+            audit.append_audit_event(log_path, event_type="FAKE_1", result="SUCCESS")
+            with self.assertRaises(audit.AuditIntegrityError):
+                audit.verify_audit_chain(log_path, checkpoint_path=cp_path)
+            self.assertNotEqual(
+                audit.load_audit_events(log_path)[-1]["event_hash"],
+                e1["event_hash"],
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,0 +1,11 @@
+{
+  "name": "flagfree-ast-engine",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Pinned JavaScript/TypeScript AST parser and format-preserving printer for FlagFree transform.py",
+  "type": "module",
+  "dependencies": {
+    "@babel/parser": "8.1.3",
+    "recast": "0.24.3"
+  }
+}

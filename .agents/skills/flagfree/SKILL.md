@@ -62,7 +62,8 @@ Follow these steps strictly in order:
     - Execute the approved archival via [archive.py](./scripts/archive.py) (`flagsmith feature update <feature> --archive`, never using `feature delete`, `--yes`, or `--no-input`) and verify the resulting archived state (`flagsmith feature list --json` vs `flagsmith feature list --include-archived --json`). Archival is project-scoped and reversible via `--unarchive`. If post-archive verification reports `FAIL` or `REVIEW`, never automatically unarchive—record the discrepancy for human review.
 
 13. **Maintain a Tamper-Evident Audit Trail ([audit.py](./scripts/audit.py))**
-    - Append every pre-archive refusal, archival execution, and post-archive verification event to an append-only, secret-redacted, SHA-256 hash-chained JSONL log using [audit.py](./scripts/audit.py). Verify log integrity with `audit.py --verify`.
+    - Append every pre-archive refusal, archival execution, and post-archive verification event to an append-only, secret-redacted, SHA-256 hash-chained JSONL log with external checkpoint support using [audit.py](./scripts/audit.py). Verify log and checkpoint integrity with `audit.py --verify --checkpoint <path>`.
+    - You can also coordinate the full lifecycle via [flagfree.py](../../../flagfree.py) (`prepare`, `resume`, `status`).
 
 14. **Stop on Ambiguity or Safety Check Failure**
     - If any evidence is ambiguous, any digest/hash/target check fails, verification returns `FAIL` or `REVIEW`, the PR is unmerged, or CLI verification does not confirm the expected state, halt immediately and record the failure in the audit log.

@@ -1,15 +1,20 @@
 """FlagFree tamper-evident append-only JSON Lines audit logger.
 
 Records structured lifecycle events with UTC timestamps, secret redaction,
-and a SHA-256 hash chain linking every event to its predecessor.
+SHA-256 hash chaining, and optional external checkpoint verification.
 
-Safety Invariants:
+Security Model & Limitations:
 - Append-only JSONL writes (never overwrites prior audit events).
 - Redacts access tokens, API keys, environment keys, raw Flagsmith config,
-  and secret CLI flags/arguments before hashing and writing.
+  and secret CLI arguments before hashing and writing.
 - Each event records ``sequence``, ``previous_event_hash``, and canonical
   ``event_hash`` (SHA-256 over canonical UTF-8 JSON excluding ``event_hash``).
-- ``verify_audit_chain()`` detects modified, reordered, or missing events.
+- External checkpoint files store ``event_count`` and ``head_hash`` (with zero
+  secrets) so log truncation, deletion, or prefix rewriting is detected.
+- Limitation: A local hash chain and local checkpoint file do not provide full
+  remote tamper-resistance against an attacker who can write both files on the
+  same host; replicate checkpoints or events to an external WORM/remote store
+  for stronger guarantees.
 """
 
 from __future__ import annotations
@@ -25,9 +30,12 @@ import os
 from pathlib import Path
 import re
 import sys
+import tempfile
 from typing import Any
 
 DEFAULT_AUDIT_LOG_PATH = Path("flagfree-audit.jsonl")
+DEFAULT_CHECKPOINT_PATH = Path("flagfree-audit.checkpoint.json")
+CHECKPOINT_SCHEMA_VERSION = "1.0"
 GENESIS_HASH = "0" * 64
 
 _SECRET_KEY_NAMES = frozenset(
@@ -86,13 +94,15 @@ _SECRET_STRING_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     ),
 )
 
+_SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+
 
 class AuditError(Exception):
     """Base exception for FlagFree audit logging failures."""
 
 
 class AuditIntegrityError(AuditError):
-    """Raised when the audit hash chain has been tampered with or has missing events."""
+    """Raised when the audit hash chain or checkpoint validation fails."""
 
 
 def _utc_now_iso() -> str:
@@ -172,8 +182,88 @@ def load_audit_events(audit_path: str | Path) -> list[dict[str, Any]]:
     return events
 
 
-def verify_audit_chain(audit_path: str | Path) -> dict[str, Any]:
-    """Verify hash-chain continuity, sequence numbering, and event integrity."""
+def load_audit_checkpoint(checkpoint_path: str | Path) -> dict[str, Any]:
+    """Load and validate an external audit checkpoint file."""
+    cp_path = Path(checkpoint_path)
+    if not cp_path.exists():
+        raise AuditError(f"Audit checkpoint file does not exist: {cp_path}")
+    if not cp_path.is_file():
+        raise AuditError(f"Audit checkpoint path is not a regular file: {cp_path}")
+
+    try:
+        parsed = json.loads(cp_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise AuditIntegrityError(
+            f"Unable to load audit checkpoint {cp_path}: {exc}"
+        ) from exc
+
+    if not isinstance(parsed, dict):
+        raise AuditIntegrityError("Audit checkpoint must be a JSON object.")
+
+    if parsed.get("schema_version") != CHECKPOINT_SCHEMA_VERSION:
+        raise AuditIntegrityError(
+            f"Unsupported audit checkpoint schema_version {parsed.get('schema_version')!r}."
+        )
+    count = parsed.get("event_count")
+    if isinstance(count, bool) or not isinstance(count, int) or count < 0:
+        raise AuditIntegrityError(f"Invalid checkpoint event_count: {count!r}.")
+
+    head_hash = parsed.get("head_hash")
+    if not isinstance(head_hash, str) or not _SHA256_RE.fullmatch(head_hash):
+        raise AuditIntegrityError(f"Invalid checkpoint head_hash: {head_hash!r}.")
+
+    return parsed
+
+
+def save_audit_checkpoint(
+    audit_path: str | Path,
+    checkpoint_path: str | Path,
+) -> dict[str, Any]:
+    """Verify the audit chain and atomically save a secret-free external checkpoint."""
+    status = verify_audit_chain(audit_path)
+    cp_path = Path(checkpoint_path)
+    cp_path.parent.mkdir(parents=True, exist_ok=True)
+
+    checkpoint = sanitize_audit_value(
+        {
+            "schema_version": CHECKPOINT_SCHEMA_VERSION,
+            "audit_log_name": Path(audit_path).name,
+            "event_count": status["event_count"],
+            "head_hash": status["head_hash"],
+            "updated_at_utc": _utc_now_iso(),
+        }
+    )
+
+    tmp_path: Path | None = None
+    try:
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=".flagfree_cp_",
+            dir=str(cp_path.parent),
+        )
+        tmp_path = Path(tmp_name)
+        data = (json.dumps(checkpoint, indent=2, sort_keys=True) + "\n").encode("utf-8")
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, cp_path)
+    except OSError as exc:
+        if tmp_path is not None and tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+        raise AuditError(f"Unable to write audit checkpoint {cp_path}: {exc}") from exc
+
+    return checkpoint
+
+
+def verify_audit_chain(
+    audit_path: str | Path,
+    *,
+    checkpoint_path: str | Path | None = None,
+) -> dict[str, Any]:
+    """Verify hash-chain continuity, sequence numbering, and optional checkpoint."""
     events = load_audit_events(audit_path)
     expected_prev = GENESIS_HASH
 
@@ -209,11 +299,40 @@ def verify_audit_chain(audit_path: str | Path) -> dict[str, Any]:
 
         expected_prev = recomputed
 
+    checkpoint_verified = False
+    checkpoint_count: int | None = None
+    if checkpoint_path is not None:
+        cp = load_audit_checkpoint(checkpoint_path)
+        checkpoint_count = cp["event_count"]
+        cp_head = cp["head_hash"].lower()
+
+        if len(events) < checkpoint_count:
+            raise AuditIntegrityError(
+                f"Truncated or missing audit log detected: log contains {len(events)} "
+                f"event(s), but external checkpoint expects at least {checkpoint_count}."
+            )
+
+        if checkpoint_count == 0:
+            if not hmac.compare_digest(cp_head, GENESIS_HASH):
+                raise AuditIntegrityError(
+                    "Audit checkpoint head_hash mismatch for empty log."
+                )
+        else:
+            at_cp_hash = events[checkpoint_count - 1]["event_hash"].lower()
+            if not hmac.compare_digest(at_cp_hash, cp_head):
+                raise AuditIntegrityError(
+                    f"Audit log diverges from external checkpoint at sequence "
+                    f"{checkpoint_count - 1}: log={at_cp_hash}, checkpoint={cp_head}."
+                )
+        checkpoint_verified = True
+
     return {
         "valid": True,
         "event_count": len(events),
         "head_hash": expected_prev,
         "audit_path": str(audit_path),
+        "checkpoint_verified": checkpoint_verified,
+        "checkpoint_event_count": checkpoint_count,
     }
 
 
@@ -239,15 +358,21 @@ def append_audit_event(
     failure_reason: str | None = None,
     details: Mapping[str, Any] | None = None,
     timestamp_utc: str | None = None,
+    checkpoint_path: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Verify existing chain and append a sanitized, hash-chained audit event."""
+    """Verify existing chain (and optional checkpoint) and append a sanitized event."""
     if not isinstance(event_type, str) or not event_type.strip():
         raise AuditError("event_type must be a non-empty string.")
     if not isinstance(result, str) or not result.strip():
         raise AuditError("result must be a non-empty string.")
 
     path = Path(audit_path)
-    chain_status = verify_audit_chain(path)
+    active_cp = (
+        checkpoint_path
+        if checkpoint_path is not None and Path(checkpoint_path).exists()
+        else None
+    )
+    chain_status = verify_audit_chain(path, checkpoint_path=active_cp)
     sequence = chain_status["event_count"]
     prev_hash = chain_status["head_hash"]
 
@@ -288,6 +413,9 @@ def append_audit_event(
     except OSError as exc:
         raise AuditError(f"Unable to append audit event to {path}: {exc}") from exc
 
+    if checkpoint_path is not None:
+        save_audit_checkpoint(path, checkpoint_path)
+
     return sanitized_event
 
 
@@ -304,9 +432,19 @@ def build_parser() -> argparse.ArgumentParser:
         help=f"Path to JSONL audit log (default: {DEFAULT_AUDIT_LOG_PATH}).",
     )
     parser.add_argument(
+        "--checkpoint",
+        metavar="PATH",
+        help="Optional external checkpoint JSON file for truncation/tamper verification.",
+    )
+    parser.add_argument(
+        "--write-checkpoint",
+        action="store_true",
+        help="Verify the audit log and write/update the checkpoint file specified by --checkpoint.",
+    )
+    parser.add_argument(
         "--verify",
         action="store_true",
-        help="Verify the audit log hash chain.",
+        help="Verify the audit log hash chain (and checkpoint if provided).",
     )
     parser.add_argument(
         "--show",
@@ -322,14 +460,29 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     try:
-        status = verify_audit_chain(args.audit_log)
+        if args.write_checkpoint:
+            if not args.checkpoint:
+                raise AuditError("--write-checkpoint requires --checkpoint PATH.")
+            cp = save_audit_checkpoint(args.audit_log, args.checkpoint)
+            print(
+                f"OK: audit checkpoint saved (events={cp['event_count']}, "
+                f"head_hash={cp['head_hash']})"
+            )
+            return 0
+
+        status = verify_audit_chain(args.audit_log, checkpoint_path=args.checkpoint)
         if args.show:
             for event in load_audit_events(args.audit_log):
                 print(json.dumps(event, ensure_ascii=False))
         else:
+            cp_msg = (
+                f", checkpoint_verified=True (cp_events={status['checkpoint_event_count']})"
+                if status["checkpoint_verified"]
+                else ""
+            )
             print(
                 f"OK: audit chain valid (events={status['event_count']}, "
-                f"head_hash={status['head_hash']})"
+                f"head_hash={status['head_hash']}{cp_msg})"
             )
     except AuditError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)

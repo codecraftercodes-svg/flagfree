@@ -20,6 +20,52 @@ if str(SCRIPTS_DIR) not in sys.path:
 import inventory  # noqa: E402
 
 
+SAMPLE_CONFIG = {
+    "configPath": {"value": "D:\\FlagFree\\flagsmith.json", "source": "default"},
+    "project": {"value": 56426, "name": "Toggle Wars", "source": "config"},
+    "organisation": {"value": None, "source": "default"},
+    "environment": {
+        "value": "ser.FAKE_CLIENT_SDK_KEY_DO_NOT_SAVE",
+        "name": "Development",
+        "source": "config",
+    },
+    "apiUrl": {"value": "https://api.flagsmith.com", "source": "default"},
+}
+
+SAMPLE_ORGS = [
+    {
+        "id": 42135,
+        "uuid": "57d9e13e-93a5-44f8-9ee0-a15defe99fa1",
+        "name": "Toggle Wars",
+    }
+]
+
+SAMPLE_PROJECTS = [
+    {
+        "id": 56426,
+        "uuid": "52d9e424-9f56-4374-9ae6-9e0e61c9ab8e",
+        "name": "Toggle Wars",
+        "organisation": 42135,
+    }
+]
+
+SAMPLE_ENVIRONMENTS = [
+    {
+        "id": 120700,
+        "uuid": "c9f1d21e-6e42-48e7-bd30-6a9a0ba9ea02",
+        "name": "Development",
+        "api_key": "FAKE_DEV_API_KEY_SECRET",
+        "project": 56426,
+    },
+    {
+        "id": 120701,
+        "uuid": "0bc748ef-927e-44af-a05b-d8348baa6d49",
+        "name": "Production",
+        "api_key": "FAKE_PROD_API_KEY_SECRET",
+        "project": 56426,
+    },
+]
+
 SAMPLE_FEATURES = [
     {
         "id": 305007,
@@ -58,8 +104,142 @@ def _completed_process(
     )
 
 
+def _mock_cli_sequence(
+    *,
+    config=SAMPLE_CONFIG,
+    projects=SAMPLE_PROJECTS,
+    orgs=SAMPLE_ORGS,
+    envs=SAMPLE_ENVIRONMENTS,
+    features=SAMPLE_FEATURES,
+    env_flags=SAMPLE_ENV_FLAGS,
+) -> list[subprocess.CompletedProcess[str]]:
+    return [
+        _completed_process(stdout=json.dumps(config)),
+        _completed_process(stdout=json.dumps(projects)),
+        _completed_process(stdout=json.dumps(orgs)),
+        _completed_process(stdout=json.dumps(envs)),
+        _completed_process(stdout=json.dumps(features)),
+        _completed_process(stdout=json.dumps(env_flags)),
+    ]
+
+
 class InventoryTests(unittest.TestCase):
-    """Test Flagsmith CLI execution, validation, normalization, and saving."""
+    """Test Flagsmith CLI execution, target identity resolution, redaction, and normalization."""
+
+    @patch("inventory.subprocess.run")
+    def test_fetch_target_identity_success_and_secret_redaction(self, mock_run) -> None:
+        mock_run.side_effect = [
+            _completed_process(stdout=json.dumps(SAMPLE_CONFIG)),
+            _completed_process(stdout=json.dumps(SAMPLE_PROJECTS)),
+            _completed_process(stdout=json.dumps(SAMPLE_ORGS)),
+            _completed_process(stdout=json.dumps(SAMPLE_ENVIRONMENTS)),
+        ]
+
+        target = inventory.fetch_target_identity()
+
+        self.assertEqual(
+            target,
+            {
+                "provider": "flagsmith",
+                "organisation": {
+                    "id": 42135,
+                    "uuid": "57d9e13e-93a5-44f8-9ee0-a15defe99fa1",
+                    "name": "Toggle Wars",
+                },
+                "project": {
+                    "id": 56426,
+                    "uuid": "52d9e424-9f56-4374-9ae6-9e0e61c9ab8e",
+                    "name": "Toggle Wars",
+                },
+                "environment": {
+                    "id": 120700,
+                    "uuid": "c9f1d21e-6e42-48e7-bd30-6a9a0ba9ea02",
+                    "name": "Development",
+                },
+            },
+        )
+        serialized = json.dumps(target)
+        self.assertNotIn("FAKE_CLIENT_SDK_KEY_DO_NOT_SAVE", serialized)
+        self.assertNotIn("FAKE_DEV_API_KEY_SECRET", serialized)
+        self.assertNotIn("api_key", serialized)
+        self.assertNotIn("configPath", serialized)
+
+    @patch("inventory.subprocess.run")
+    def test_missing_organisation_identity_rejected(self, mock_run) -> None:
+        proj_no_org = [{**SAMPLE_PROJECTS[0], "organisation": None}]
+        mock_run.side_effect = [
+            _completed_process(stdout=json.dumps(SAMPLE_CONFIG)),
+            _completed_process(stdout=json.dumps(proj_no_org)),
+        ]
+        with self.assertRaises(inventory.FlagsmithTargetError):
+            inventory.fetch_target_identity()
+
+    @patch("inventory.subprocess.run")
+    def test_missing_project_identity_rejected(self, mock_run) -> None:
+        cfg_no_proj = {**SAMPLE_CONFIG, "project": {"value": None, "source": "default"}}
+        mock_run.side_effect = [_completed_process(stdout=json.dumps(cfg_no_proj))]
+        with self.assertRaises(inventory.FlagsmithTargetError):
+            inventory.fetch_target_identity()
+
+    @patch("inventory.subprocess.run")
+    def test_missing_environment_identity_rejected(self, mock_run) -> None:
+        cfg_no_env = {
+            **SAMPLE_CONFIG,
+            "environment": {"value": None, "name": None, "source": "default"},
+        }
+        mock_run.side_effect = [
+            _completed_process(stdout=json.dumps(cfg_no_env)),
+            _completed_process(stdout=json.dumps(SAMPLE_PROJECTS)),
+            _completed_process(stdout=json.dumps(SAMPLE_ORGS)),
+            _completed_process(stdout=json.dumps(SAMPLE_ENVIRONMENTS)),
+        ]
+        with self.assertRaises(inventory.FlagsmithTargetError):
+            inventory.fetch_target_identity()
+
+    @patch("inventory.subprocess.run")
+    def test_environment_belonging_to_different_project_rejected(self, mock_run) -> None:
+        wrong_project_envs = [{**SAMPLE_ENVIRONMENTS[0], "project": 99999}]
+        mock_run.side_effect = [
+            _completed_process(stdout=json.dumps(SAMPLE_CONFIG)),
+            _completed_process(stdout=json.dumps(SAMPLE_PROJECTS)),
+            _completed_process(stdout=json.dumps(SAMPLE_ORGS)),
+            _completed_process(stdout=json.dumps(wrong_project_envs)),
+        ]
+        with self.assertRaises(inventory.FlagsmithTargetError):
+            inventory.fetch_target_identity()
+
+    @patch("inventory.subprocess.run")
+    def test_ambiguous_project_or_environment_resolution_rejected(self, mock_run) -> None:
+        # Ambiguous project by name when ID is not provided
+        cfg_name_proj = {**SAMPLE_CONFIG, "project": {"value": "Toggle Wars", "source": "config"}}
+        dup_projects = [
+            SAMPLE_PROJECTS[0],
+            {**SAMPLE_PROJECTS[0], "id": 56427},
+        ]
+        mock_run.side_effect = [
+            _completed_process(stdout=json.dumps(cfg_name_proj)),
+            _completed_process(stdout=json.dumps(dup_projects)),
+        ]
+        with self.assertRaises(inventory.FlagsmithTargetError):
+            inventory.fetch_target_identity()
+
+        # Ambiguous environment when two entries share name and no key differentiates
+        cfg_no_key = {
+            **SAMPLE_CONFIG,
+            "environment": {"value": None, "name": "Development", "source": "config"},
+        }
+        dup_envs = [
+            SAMPLE_ENVIRONMENTS[0],
+            {**SAMPLE_ENVIRONMENTS[0], "id": 120799},
+        ]
+        mock_run.side_effect = [
+            _completed_process(stdout=json.dumps(cfg_no_key)),
+            _completed_process(stdout=json.dumps(SAMPLE_PROJECTS)),
+            _completed_process(stdout=json.dumps(SAMPLE_ORGS)),
+            _completed_process(stdout=json.dumps(dup_envs)),
+        ]
+        with self.assertRaises(inventory.FlagsmithTargetError):
+            inventory.fetch_target_identity()
 
     @patch("inventory.subprocess.run")
     def test_fetch_features_valid_json(self, mock_run) -> None:
@@ -198,19 +378,16 @@ class InventoryTests(unittest.TestCase):
 
     @patch("inventory.subprocess.run")
     def test_unexpected_json_structure_rejected(self, mock_run) -> None:
-        # Scalar top-level JSON rejected by run_flagsmith_command
         mock_run.return_value = _completed_process(stdout='"just-a-string"')
         with self.assertRaises(inventory.FlagsmithResponseError):
             inventory.run_flagsmith_command(["feature", "list", "--json"])
 
-        # Dict top-level JSON rejected by fetch_features / fetch_environment_flags
         mock_run.return_value = _completed_process(stdout='{"unexpected": "object"}')
         with self.assertRaises(inventory.FlagsmithResponseError):
             inventory.fetch_features()
         with self.assertRaises(inventory.FlagsmithResponseError):
             inventory.fetch_environment_flags()
 
-        # List containing non-object element rejected
         mock_run.return_value = _completed_process(stdout='["not-an-object"]')
         with self.assertRaises(inventory.FlagsmithResponseError):
             inventory.fetch_features()
@@ -223,17 +400,28 @@ class InventoryTests(unittest.TestCase):
         with self.assertRaises(inventory.FlagsmithTimeoutError):
             inventory.run_flagsmith_command(["flag", "list", "--json"], timeout=5)
 
+    def test_save_inventory_rejects_secrets(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out_path = Path(tmp) / "inventory.json"
+            leaky = {
+                "schema_version": "0.1",
+                "target": {"environment": {"api_key": "secret"}},
+                "features": [],
+            }
+            with self.assertRaises(inventory.InventoryError):
+                inventory.save_inventory(leaky, out_path)
+
     @patch("inventory.subprocess.run")
-    def test_collect_and_save_json_file_output_and_cli(self, mock_run) -> None:
+    def test_collect_and_save_json_file_output_and_cli_no_secrets(self, mock_run) -> None:
         mock_run.side_effect = [
-            _completed_process(stdout=json.dumps(SAMPLE_FEATURES)),
-            _completed_process(stdout=json.dumps(SAMPLE_ENV_FLAGS)),
-            _completed_process(stdout=json.dumps(SAMPLE_FEATURES)),
-            _completed_process(stdout=json.dumps(SAMPLE_ENV_FLAGS)),
+            *_mock_cli_sequence(),
+            *_mock_cli_sequence(),
         ]
 
         collected = inventory.collect_inventory()
         self.assertEqual(len(collected["features"]), 1)
+        self.assertEqual(collected["target"]["project"]["id"], 56426)
+        self.assertEqual(collected["target"]["environment"]["id"], 120700)
 
         with tempfile.TemporaryDirectory() as tmp:
             out_path = Path(tmp) / "nested" / "inventory.json"
@@ -241,7 +429,11 @@ class InventoryTests(unittest.TestCase):
             self.assertEqual(exit_code, 0)
             self.assertTrue(out_path.is_file())
 
-            written = json.loads(out_path.read_text(encoding="utf-8"))
+            raw_written = out_path.read_text(encoding="utf-8")
+            self.assertNotIn("FAKE_CLIENT_SDK_KEY_DO_NOT_SAVE", raw_written)
+            self.assertNotIn("FAKE_DEV_API_KEY_SECRET", raw_written)
+            self.assertNotIn("api_key", raw_written)
+            written = json.loads(raw_written)
             self.assertEqual(written, collected)
 
 

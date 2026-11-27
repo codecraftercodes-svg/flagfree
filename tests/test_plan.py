@@ -19,8 +19,17 @@ import guard  # noqa: E402
 import plan  # noqa: E402
 
 
+SAMPLE_TARGET = {
+    "provider": "flagsmith",
+    "organisation": {"id": 42135, "name": "Toggle Wars"},
+    "project": {"id": 56426, "name": "Toggle Wars"},
+    "environment": {"id": 120700, "name": "Development"},
+}
+
+
 def _flagsmith_evidence(
     *,
+    feature_id: int | None = 305007,
     project_enabled: bool = False,
     env_enabled: bool = False,
     code_references: int = 0,
@@ -29,7 +38,8 @@ def _flagsmith_evidence(
 ) -> dict:
     return {
         "type": "flagsmith_state",
-        "project_feature_present": True,
+        "feature_id": feature_id,
+        "project_feature_present": feature_id is not None,
         "environment_flag_present": True,
         "project_feature_enabled": project_enabled,
         "environment_flag_enabled": env_enabled,
@@ -53,7 +63,7 @@ def _sample_classification_report(entries: list[dict]) -> dict:
 
 
 class PlanTests(unittest.TestCase):
-    """Test deterministic plan generation, guard compatibility, and safety rules."""
+    """Test deterministic plan generation, target binding, and guard compatibility."""
 
     def test_valid_plan_with_remove_and_non_remove_flags(self) -> None:
         report = _sample_classification_report(
@@ -72,7 +82,11 @@ class PlanTests(unittest.TestCase):
                             "method": "flagsmith.hasFeature",
                             "snippet": 'if (flagsmith.hasFeature("show_demo_button")) {',
                         },
-                        _flagsmith_evidence(project_enabled=False, env_enabled=True),
+                        _flagsmith_evidence(
+                            feature_id=305007,
+                            project_enabled=False,
+                            env_enabled=True,
+                        ),
                     ],
                 },
                 {
@@ -81,7 +95,11 @@ class PlanTests(unittest.TestCase):
                     "retirement_intent": True,
                     "reasons": ["Explicit intent and all checks passed"],
                     "evidence": [
-                        _flagsmith_evidence(project_enabled=False, env_enabled=False)
+                        _flagsmith_evidence(
+                            feature_id=305008,
+                            project_enabled=False,
+                            env_enabled=False,
+                        )
                     ],
                 },
                 {
@@ -89,20 +107,36 @@ class PlanTests(unittest.TestCase):
                     "classification": "UNKNOWN",
                     "retirement_intent": False,
                     "reasons": ["No references and no retirement intent"],
-                    "evidence": [_flagsmith_evidence()],
+                    "evidence": [_flagsmith_evidence(feature_id=305009)],
                 },
             ]
         )
 
-        generated = plan.build_cleanup_plan(report, "abc1234def5678")
+        generated = plan.build_cleanup_plan(
+            report,
+            "abc1234def5678",
+            target=SAMPLE_TARGET,
+        )
 
-        self.assertEqual(generated["schema_version"], "1.0")
+        self.assertEqual(generated["schema_version"], "1.1")
         self.assertEqual(generated["base_commit"], "abc1234def5678")
+        self.assertEqual(generated["target"], SAMPLE_TARGET)
         self.assertEqual(len(generated["flags"]), 3)
         self.assertEqual(len(generated["actions"]), 1)
-        self.assertEqual(generated["actions"][0]["flag_name"], "legacy_banner")
-        self.assertEqual(generated["actions"][0]["action_type"], "archive_flagsmith_feature")
-        self.assertEqual(generated["actions"][0]["code_edits"], [])
+
+        action = generated["actions"][0]
+        self.assertEqual(action["flag_name"], "legacy_banner")
+        self.assertEqual(action["feature_id"], 305008)
+        self.assertEqual(action["action_type"], "archive_flagsmith_feature")
+        self.assertEqual(
+            action["cli_command_template"],
+            "flagsmith feature update legacy_banner --archive",
+        )
+        self.assertTrue(action["reversible"])
+        self.assertTrue(action["prerequisites"]["require_pr_merged"])
+        self.assertEqual(action["prerequisites"]["pr_status"], "NOT_YET_MERGED")
+        self.assertTrue(action["approval_state"]["distinct_from_plan_approval"])
+        self.assertEqual(action["code_edits"], [])
         self.assertEqual(generated["summary"]["status"], "READY_FOR_APPROVAL")
 
         # Preserves distinct project/env enabled booleans
@@ -122,12 +156,22 @@ class PlanTests(unittest.TestCase):
                     "classification": "KEEP",
                     "retirement_intent": False,
                     "reasons": ["Static reference found"],
-                    "evidence": [_flagsmith_evidence(project_enabled=False, env_enabled=True)],
+                    "evidence": [
+                        _flagsmith_evidence(
+                            feature_id=305007,
+                            project_enabled=False,
+                            env_enabled=True,
+                        )
+                    ],
                 }
             ]
         )
 
-        generated = plan.build_cleanup_plan(report, "5404fc8173c6cbaf2b7f42d8c1a13dc3e48ed183")
+        generated = plan.build_cleanup_plan(
+            report,
+            "5404fc8173c6cbaf2b7f42d8c1a13dc3e48ed183",
+            target=SAMPLE_TARGET,
+        )
 
         self.assertEqual(generated["actions"], [])
         self.assertEqual(generated["summary"]["planned_actions"], 0)
@@ -137,7 +181,11 @@ class PlanTests(unittest.TestCase):
 
     def test_zero_flags_report_produces_valid_empty_plan(self) -> None:
         report = _sample_classification_report([])
-        generated = plan.build_cleanup_plan(report, "5404fc8173c6cbaf2b7f42d8c1a13dc3e48ed183")
+        generated = plan.build_cleanup_plan(
+            report,
+            "5404fc8173c6cbaf2b7f42d8c1a13dc3e48ed183",
+            target=SAMPLE_TARGET,
+        )
         self.assertEqual(generated["flags"], [])
         self.assertEqual(generated["actions"], [])
         self.assertEqual(generated["summary"]["total_flags"], 0)
@@ -150,21 +198,21 @@ class PlanTests(unittest.TestCase):
             "classification": "REMOVE",
             "retirement_intent": True,
             "reasons": ["Clean removal"],
-            "evidence": [_flagsmith_evidence()],
+            "evidence": [_flagsmith_evidence(feature_id=101)],
         }
         entry_b = {
             "flag_name": "zeta_flag",
             "classification": "REVIEW",
             "retirement_intent": False,
             "reasons": ["Dynamic reference exists"],
-            "evidence": [_flagsmith_evidence()],
+            "evidence": [_flagsmith_evidence(feature_id=102)],
         }
 
         report_order_1 = _sample_classification_report([copy.deepcopy(entry_b), copy.deepcopy(entry_a)])
         report_order_2 = _sample_classification_report([copy.deepcopy(entry_a), copy.deepcopy(entry_b)])
 
-        plan_1 = plan.build_cleanup_plan(report_order_1, "commit123")
-        plan_2 = plan.build_cleanup_plan(report_order_2, "commit123")
+        plan_1 = plan.build_cleanup_plan(report_order_1, "commit123", target=SAMPLE_TARGET)
+        plan_2 = plan.build_cleanup_plan(report_order_2, "commit123", target=SAMPLE_TARGET)
 
         self.assertEqual(plan_1, plan_2)
         self.assertEqual(
@@ -176,6 +224,50 @@ class PlanTests(unittest.TestCase):
             plan.calculate_plan_digest(plan_1),
         )
 
+    def test_reject_missing_target_or_feature_id_or_secrets(self) -> None:
+        report = _sample_classification_report(
+            [
+                {
+                    "flag_name": "retire_me",
+                    "classification": "REMOVE",
+                    "retirement_intent": True,
+                    "reasons": ["Clean removal"],
+                    "evidence": [_flagsmith_evidence(feature_id=305010)],
+                }
+            ]
+        )
+
+        # Missing target identity
+        with self.assertRaises(plan.PlanInputError):
+            plan.build_cleanup_plan(report, "commit123", target=None)
+
+        # Missing project/environment in target
+        bad_target = copy.deepcopy(SAMPLE_TARGET)
+        del bad_target["environment"]["id"]
+        with self.assertRaises(plan.PlanInputError):
+            plan.build_cleanup_plan(report, "commit123", target=bad_target)
+
+        # Secret inside target rejected
+        secret_target = copy.deepcopy(SAMPLE_TARGET)
+        secret_target["environment"]["api_key"] = "do-not-store"
+        with self.assertRaises(plan.PlanInputError):
+            plan.build_cleanup_plan(report, "commit123", target=secret_target)
+
+        # Missing feature_id for REMOVE candidate rejected
+        missing_fid_report = _sample_classification_report(
+            [
+                {
+                    "flag_name": "retire_no_id",
+                    "classification": "REMOVE",
+                    "retirement_intent": True,
+                    "reasons": ["Missing ID"],
+                    "evidence": [_flagsmith_evidence(feature_id=None)],
+                }
+            ]
+        )
+        with self.assertRaises(plan.PlanGenerationError):
+            plan.build_cleanup_plan(missing_fid_report, "commit123", target=SAMPLE_TARGET)
+
     def test_reject_invalid_classification_and_missing_evidence_and_unsupported_version(self) -> None:
         invalid_cls_report = _sample_classification_report(
             [
@@ -184,12 +276,12 @@ class PlanTests(unittest.TestCase):
                     "classification": "ARCHIVE_IMMEDIATELY",
                     "retirement_intent": True,
                     "reasons": ["Invalid"],
-                    "evidence": [_flagsmith_evidence()],
+                    "evidence": [_flagsmith_evidence(feature_id=1)],
                 }
             ]
         )
         with self.assertRaises(plan.PlanInputError):
-            plan.build_cleanup_plan(invalid_cls_report, "commit123")
+            plan.build_cleanup_plan(invalid_cls_report, "commit123", target=SAMPLE_TARGET)
 
         missing_evidence_report = _sample_classification_report(
             [
@@ -203,7 +295,7 @@ class PlanTests(unittest.TestCase):
             ]
         )
         with self.assertRaises(plan.PlanInputError):
-            plan.build_cleanup_plan(missing_evidence_report, "commit123")
+            plan.build_cleanup_plan(missing_evidence_report, "commit123", target=SAMPLE_TARGET)
 
         unsafe_remove_report = _sample_classification_report(
             [
@@ -212,17 +304,17 @@ class PlanTests(unittest.TestCase):
                     "classification": "REMOVE",
                     "retirement_intent": True,
                     "reasons": ["Tampered report with segment overrides"],
-                    "evidence": [_flagsmith_evidence(segment_overrides=2)],
+                    "evidence": [_flagsmith_evidence(feature_id=2, segment_overrides=2)],
                 }
             ]
         )
         with self.assertRaises(plan.PlanGenerationError):
-            plan.build_cleanup_plan(unsafe_remove_report, "commit123")
+            plan.build_cleanup_plan(unsafe_remove_report, "commit123", target=SAMPLE_TARGET)
 
         bad_version_report = _sample_classification_report([])
         bad_version_report["schema_version"] = "9.9"
         with self.assertRaises(plan.PlanInputError):
-            plan.build_cleanup_plan(bad_version_report, "commit123")
+            plan.build_cleanup_plan(bad_version_report, "commit123", target=SAMPLE_TARGET)
 
     def test_reject_malformed_input_and_cli_end_to_end_with_guard(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -239,7 +331,7 @@ class PlanTests(unittest.TestCase):
                         "classification": "REMOVE",
                         "retirement_intent": True,
                         "reasons": ["Clean retirement candidate"],
-                        "evidence": [_flagsmith_evidence()],
+                        "evidence": [_flagsmith_evidence(feature_id=305020)],
                     }
                 ]
             )
@@ -254,6 +346,18 @@ class PlanTests(unittest.TestCase):
                     str(cls_path),
                     "--base-commit",
                     commit,
+                    "--organisation-id",
+                    "42135",
+                    "--organisation-name",
+                    "Toggle Wars",
+                    "--project-id",
+                    "56426",
+                    "--project-name",
+                    "Toggle Wars",
+                    "--environment-id",
+                    "120700",
+                    "--environment-name",
+                    "Development",
                     "--output",
                     str(plan_path),
                 ]
@@ -272,6 +376,10 @@ class PlanTests(unittest.TestCase):
                         digest,
                         "--current-commit",
                         commit,
+                        "--expected-project-id",
+                        "56426",
+                        "--expected-environment-id",
+                        "120700",
                     ]
                 ),
                 0,
@@ -285,6 +393,51 @@ class PlanTests(unittest.TestCase):
                         digest,
                         "--current-commit",
                         "stalecommit999",
+                    ]
+                ),
+                1,
+            )
+
+    def test_consumes_report_target_automatically_and_rejects_conflicting_manual_target(self) -> None:
+        report = _sample_classification_report(
+            [
+                {
+                    "flag_name": "retire_me",
+                    "classification": "REMOVE",
+                    "retirement_intent": True,
+                    "reasons": ["Clean retirement candidate"],
+                    "evidence": [_flagsmith_evidence(feature_id=305021)],
+                }
+            ]
+        )
+        report["target"] = copy.deepcopy(SAMPLE_TARGET)
+
+        # Consumes report["target"] automatically without manual target arg
+        generated = plan.build_cleanup_plan(report, "commit123")
+        self.assertEqual(generated["target"], SAMPLE_TARGET)
+        self.assertEqual(generated["actions"][0]["target"], SAMPLE_TARGET)
+
+        # Rejects conflicting manually supplied target
+        conflicting = copy.deepcopy(SAMPLE_TARGET)
+        conflicting["environment"]["id"] = 999999
+        conflicting["environment"]["name"] = "Production"
+        with self.assertRaises(plan.PlanInputError):
+            plan.build_cleanup_plan(report, "commit123", target=conflicting)
+
+        # Rejects conflicting partial CLI override
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            cls_path = tmp_dir / "cls.json"
+            cls_path.write_text(json.dumps(report), encoding="utf-8")
+            self.assertEqual(
+                plan.main(
+                    [
+                        "--classification",
+                        str(cls_path),
+                        "--base-commit",
+                        "commit123",
+                        "--project-id",
+                        "99999",
                     ]
                 ),
                 1,

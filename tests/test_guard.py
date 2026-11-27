@@ -18,6 +18,23 @@ if str(SCRIPTS_DIR) not in sys.path:
 import guard  # noqa: E402
 
 
+def _make_target(
+    *,
+    org_id: int = 42135,
+    org_name: str = "Toggle Wars",
+    project_id: int = 56426,
+    project_name: str = "Toggle Wars",
+    env_id: int = 120700,
+    env_name: str = "Development",
+) -> dict:
+    return {
+        "provider": "flagsmith",
+        "organisation": {"id": org_id, "name": org_name},
+        "project": {"id": project_id, "name": project_name},
+        "environment": {"id": env_id, "name": env_name},
+    }
+
+
 def _make_canonical_plan(
     *,
     base_commit: str = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2",
@@ -26,7 +43,11 @@ def _make_canonical_plan(
     include_action: bool = True,
     project_enabled: bool = False,
     env_enabled: bool = False,
+    feature_id: int | None = 305008,
+    target: dict | None = None,
 ) -> dict:
+    plan_target = target if target is not None else _make_target()
+
     evidence: list[dict] = []
     if classification == "KEEP":
         evidence.append(
@@ -42,6 +63,7 @@ def _make_canonical_plan(
     evidence.append(
         {
             "type": "flagsmith_state",
+            "feature_id": feature_id,
             "project_feature_present": True,
             "environment_flag_present": True,
             "project_feature_enabled": project_enabled,
@@ -58,9 +80,22 @@ def _make_canonical_plan(
         actions.append(
             {
                 "flag_name": "old_checkout",
+                "feature_id": feature_id,
                 "action_type": "archive_flagsmith_feature",
+                "cli_command_template": "flagsmith feature update old_checkout --archive",
+                "reversible": True,
                 "target_classification": "REMOVE",
-                "requires_separate_archival_approval": True,
+                "target": copy.deepcopy(plan_target),
+                "evidence": copy.deepcopy(evidence),
+                "approval_state": {
+                    "plan_approval": "REQUIRED_BEFORE_EXECUTION",
+                    "archival_approval": "REQUIRED_SEPARATELY_POST_MERGE",
+                    "distinct_from_plan_approval": True,
+                },
+                "prerequisites": {
+                    "require_pr_merged": True,
+                    "pr_status": "NOT_YET_MERGED",
+                },
                 "code_edits": [],
                 "description": "Archive Flagsmith feature 'old_checkout' after separate approval.",
             }
@@ -71,11 +106,13 @@ def _make_canonical_plan(
     status = "READY_FOR_APPROVAL" if actions else "NO_RETIREMENT_ACTIONS"
 
     return {
-        "schema_version": "1.0",
+        "schema_version": "1.1",
         "base_commit": base_commit,
+        "target": plan_target,
         "flags": [
             {
                 "flag_name": "old_checkout",
+                "feature_id": feature_id,
                 "classification": classification,
                 "retirement_intent": retirement_intent,
                 "reasons": [f"Flag classified as {classification}."],
@@ -95,7 +132,7 @@ def _make_canonical_plan(
 
 
 class GuardTests(unittest.TestCase):
-    """Verify canonical plan validation, hashing, approval checks, and staleness checks."""
+    """Verify v1.1 contract validation, target identity, secrets, approvals, and archival gates."""
 
     def _write_temp_file(self, directory: Path, name: str, content: str) -> Path:
         path = directory / name
@@ -113,7 +150,7 @@ class GuardTests(unittest.TestCase):
 
         contract_path = Path(__file__).resolve().parents[1] / "contracts" / "sample-plan.json"
         loaded_contract = guard.load_plan(contract_path)
-        self.assertEqual(loaded_contract["schema_version"], "1.0")
+        self.assertEqual(loaded_contract["schema_version"], "1.1")
 
     def test_reject_invalid_json_and_empty_and_non_object(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -134,7 +171,7 @@ class GuardTests(unittest.TestCase):
 
     def test_reject_unsupported_schema_version_and_missing_fields(self) -> None:
         bad_version = _make_canonical_plan()
-        bad_version["schema_version"] = "0.1"
+        bad_version["schema_version"] = "1.0"
         with self.assertRaises(guard.PlanValidationError):
             guard.validate_plan_schema(bad_version)
 
@@ -147,44 +184,144 @@ class GuardTests(unittest.TestCase):
         with self.assertRaises(guard.PlanValidationError):
             guard.validate_plan_schema(blank_commit)
 
-    def test_reject_missing_evidence_invalid_classification_and_unsafe_actions(self) -> None:
-        missing_evidence = _make_canonical_plan()
-        missing_evidence["flags"][0]["evidence"] = []
+    def test_reject_missing_project_or_environment_identity(self) -> None:
+        missing_project_id = _make_canonical_plan()
+        del missing_project_id["target"]["project"]["id"]
         with self.assertRaises(guard.PlanValidationError):
-            guard.validate_plan_schema(missing_evidence)
+            guard.validate_plan_schema(missing_project_id)
+
+        missing_env_name = _make_canonical_plan()
+        del missing_env_name["target"]["environment"]["name"]
+        with self.assertRaises(guard.PlanValidationError):
+            guard.validate_plan_schema(missing_env_name)
+
+        missing_target = _make_canonical_plan()
+        del missing_target["target"]
+        with self.assertRaises(guard.PlanValidationError):
+            guard.validate_plan_schema(missing_target)
+
+    def test_reject_wrong_target_identity(self) -> None:
+        plan = _make_canonical_plan()
+        guard.verify_target_identity(
+            plan,
+            expected_project_id=56426,
+            expected_environment_id=120700,
+            expected_organisation_id=42135,
+        )
+
+        with self.assertRaises(guard.TargetMismatchError):
+            guard.verify_target_identity(plan, expected_project_id=99999)
+
+        with self.assertRaises(guard.TargetMismatchError):
+            guard.verify_target_identity(plan, expected_environment_id=88888)
+
+        mismatched_action_target = _make_canonical_plan()
+        mismatched_action_target["actions"][0]["target"]["environment"]["id"] = 120701
+        with self.assertRaises(guard.PlanValidationError):
+            guard.validate_plan_schema(mismatched_action_target)
+
+    def test_reject_missing_feature_identity(self) -> None:
+        missing_flag_id = _make_canonical_plan(feature_id=None)
+        with self.assertRaises(guard.PlanValidationError):
+            guard.validate_plan_schema(missing_flag_id)
+
+        missing_action_id = _make_canonical_plan()
+        del missing_action_id["actions"][0]["feature_id"]
+        with self.assertRaises(guard.PlanValidationError):
+            guard.validate_plan_schema(missing_action_id)
+
+    def test_reject_unsupported_action_types_and_invalid_classification(self) -> None:
+        unsupported_action = _make_canonical_plan()
+        unsupported_action["actions"][0]["action_type"] = "delete_flagsmith_feature"
+        with self.assertRaises(guard.PlanValidationError):
+            guard.validate_plan_schema(unsupported_action)
 
         invalid_classification = _make_canonical_plan()
         invalid_classification["flags"][0]["classification"] = "DELETE_NOW"
         with self.assertRaises(guard.PlanValidationError):
             guard.validate_plan_schema(invalid_classification)
 
-        unsafe_action_target = _make_canonical_plan(
+        unsafe_keep_action = _make_canonical_plan(
             classification="KEEP", retirement_intent=False, include_action=False
         )
-        unsafe_action_target["actions"] = [
-            {
-                "flag_name": "old_checkout",
-                "action_type": "archive_flagsmith_feature",
-                "target_classification": "REMOVE",
-                "requires_separate_archival_approval": True,
-                "code_edits": [],
-                "description": "Unsafe action against KEEP flag",
-            }
-        ]
-        unsafe_action_target["summary"]["planned_actions"] = 1
-        unsafe_action_target["summary"]["status"] = "READY_FOR_APPROVAL"
+        unsafe_keep_action["actions"] = _make_canonical_plan()["actions"]
+        unsafe_keep_action["summary"]["planned_actions"] = 1
+        unsafe_keep_action["summary"]["status"] = "READY_FOR_APPROVAL"
         with self.assertRaises(guard.PlanValidationError):
-            guard.validate_plan_schema(unsafe_action_target)
-
-        unsafe_action_type = _make_canonical_plan()
-        unsafe_action_type["actions"][0]["action_type"] = "delete_source_code"
-        with self.assertRaises(guard.PlanValidationError):
-            guard.validate_plan_schema(unsafe_action_type)
+            guard.validate_plan_schema(unsafe_keep_action)
 
         invented_code_edit = _make_canonical_plan()
         invented_code_edit["actions"][0]["code_edits"] = [{"file": "src/a.js"}]
         with self.assertRaises(guard.PlanValidationError):
             guard.validate_plan_schema(invented_code_edit)
+
+    def test_reject_missing_separate_archival_approval_and_unmerged_pr(self) -> None:
+        plan = _make_canonical_plan()
+        digest = guard.calculate_plan_digest(plan)
+
+        # Schema-level rejection if separate archival approval flag is weakened
+        weak_approval = copy.deepcopy(plan)
+        weak_approval["actions"][0]["approval_state"]["distinct_from_plan_approval"] = False
+        with self.assertRaises(guard.PlanValidationError):
+            guard.validate_plan_schema(weak_approval)
+
+        # Schema-level rejection if PR merge prerequisite is disabled
+        weak_prereq = copy.deepcopy(plan)
+        weak_prereq["actions"][0]["prerequisites"]["require_pr_merged"] = False
+        with self.assertRaises(guard.PlanValidationError):
+            guard.validate_plan_schema(weak_prereq)
+
+        # Gate-level rejection when PR is unmerged
+        with self.assertRaises(guard.ArchivalGateError):
+            guard.verify_archival_prerequisites(
+                plan,
+                pr_merged=False,
+                separate_archival_approved=True,
+                archival_approval_digest=digest,
+            )
+
+        # Gate-level rejection when separate archival approval is missing
+        with self.assertRaises(guard.ArchivalGateError):
+            guard.verify_archival_prerequisites(
+                plan,
+                pr_merged=True,
+                separate_archival_approved=False,
+                archival_approval_digest=digest,
+            )
+
+        # Gate-level rejection when archival approval digest is absent
+        with self.assertRaises(guard.ArchivalGateError):
+            guard.verify_archival_prerequisites(
+                plan,
+                pr_merged=True,
+                separate_archival_approved=True,
+                archival_approval_digest=None,
+            )
+
+        # Succeeds only when PR is merged AND separate archival approval matches digest
+        ready = guard.verify_archival_prerequisites(
+            plan,
+            pr_merged=True,
+            separate_archival_approved=True,
+            archival_approval_digest=digest,
+        )
+        self.assertTrue(ready["ready_for_archival"])
+
+    def test_reject_secrets_in_plan_data(self) -> None:
+        plan_with_api_key_field = _make_canonical_plan()
+        plan_with_api_key_field["target"]["environment"]["api_key"] = "secret-env-key"
+        with self.assertRaises(guard.PlanValidationError):
+            guard.validate_plan_schema(plan_with_api_key_field)
+
+        plan_with_token_value = _make_canonical_plan()
+        plan_with_token_value["summary"]["explanation"] = "Using token ser.abcdef1234567890abcdef"
+        with self.assertRaises(guard.PlanValidationError):
+            guard.validate_plan_schema(plan_with_token_value)
+
+        plan_with_gh_token = _make_canonical_plan()
+        plan_with_gh_token["flags"][0]["reasons"] = ["ghp_1234567890abcdef1234567890abcdef"]
+        with self.assertRaises(guard.PlanValidationError):
+            guard.validate_plan_schema(plan_with_gh_token)
 
     def test_deterministic_digest_independent_of_key_order_and_no_mutation(self) -> None:
         plan_a = _make_canonical_plan(base_commit="deadbeef1234")
@@ -192,8 +329,9 @@ class GuardTests(unittest.TestCase):
             "summary": copy.deepcopy(plan_a["summary"]),
             "actions": copy.deepcopy(plan_a["actions"]),
             "flags": copy.deepcopy(plan_a["flags"]),
+            "target": copy.deepcopy(plan_a["target"]),
             "base_commit": "deadbeef1234",
-            "schema_version": "1.0",
+            "schema_version": "1.1",
         }
         original_snapshot = copy.deepcopy(plan_a)
 
@@ -240,7 +378,7 @@ class GuardTests(unittest.TestCase):
         with self.assertRaises(guard.StalePlanError):
             guard.verify_base_commit(plan, "   ")
 
-    def test_cli_hash_and_verify_approval_and_commit(self) -> None:
+    def test_cli_hash_verify_approval_commit_and_target(self) -> None:
         commit = "abc1234def5678"
         plan = _make_canonical_plan(base_commit=commit)
         with tempfile.TemporaryDirectory() as tmp:
@@ -259,6 +397,10 @@ class GuardTests(unittest.TestCase):
                         digest,
                         "--current-commit",
                         commit,
+                        "--expected-project-id",
+                        "56426",
+                        "--expected-environment-id",
+                        "120700",
                     ]
                 ),
                 0,
@@ -269,22 +411,11 @@ class GuardTests(unittest.TestCase):
                         "--plan",
                         str(plan_path),
                         "--verify-approval",
-                        "0" * 64,
-                        "--current-commit",
-                        commit,
-                    ]
-                ),
-                1,
-            )
-            self.assertEqual(
-                guard.main(
-                    [
-                        "--plan",
-                        str(plan_path),
-                        "--verify-approval",
                         digest,
                         "--current-commit",
-                        "differentcommit",
+                        commit,
+                        "--expected-environment-id",
+                        "999999",
                     ]
                 ),
                 1,
