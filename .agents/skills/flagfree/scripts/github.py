@@ -693,17 +693,19 @@ def publish_cleanup_pr(
         branch_name or build_branch_name(flag_name, plan_digest),
         base_branch,
     )
+    already_on_target_branch = wt_info["current_branch"] == target_branch
 
-    # Check if local branch already exists
-    ref_check = _run_git(
-        root,
-        ["show-ref", "--verify", "--quiet", f"refs/heads/{target_branch}"],
-        check=False,
-    )
-    if ref_check.returncode == 0:
-        raise GitHubRepoError(
-            f"Local branch {target_branch!r} already exists; refusing to overwrite."
+    if not already_on_target_branch:
+        # Check if local branch already exists before creating it
+        ref_check = _run_git(
+            root,
+            ["show-ref", "--verify", "--quiet", f"refs/heads/{target_branch}"],
+            check=False,
         )
+        if ref_check.returncode == 0:
+            raise GitHubRepoError(
+                f"Local branch {target_branch!r} already exists; refusing to overwrite."
+            )
 
     # Check existing PRs for duplicate open PRs or closed-unmerged PRs
     existing_prs = find_existing_prs(
@@ -747,8 +749,9 @@ def publish_cleanup_pr(
             "plan_digest": plan_digest,
         }
 
-    # 1. Create dedicated cleanup branch
-    _run_git(root, ["checkout", "-b", target_branch])
+    # 1. Create dedicated cleanup branch if not already created by apply.py
+    if not already_on_target_branch:
+        _run_git(root, ["checkout", "-b", target_branch])
 
     # 2. Stage ONLY explicitly approved transformed source files (never `git add .`)
     approved_list = sorted(approved_hashes)

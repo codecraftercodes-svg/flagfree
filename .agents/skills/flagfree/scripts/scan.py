@@ -31,6 +31,7 @@ SUPPORTED_EXTENSIONS: frozenset[str] = frozenset(
 
 EXCLUDED_DIRS: frozenset[str] = frozenset(
     {
+        ".agents",
         ".git",
         ".venv",
         "venv",
@@ -552,94 +553,381 @@ def scan_file(
 
     tokens = _tokenize_js_ts(source)
     n = len(tokens)
-    i = 0
-    while i + 3 < n:
-        t0, t1, t2, t3 = tokens[i], tokens[i + 1], tokens[i + 2], tokens[i + 3]
-        is_member_access = (
-            t0.kind == "IDENT"
-            and t1.kind == "PUNCT"
-            and t1.value == "."
-            and t2.kind == "IDENT"
-            and t3.kind == "PUNCT"
-            and t3.value == "("
+    aliased_clients: set[str] = set()
+    aliased_methods: set[str] = set()
+    non_call_prefixes = frozenset(
+        {"function", "if", "for", "while", "switch", "catch", "class", "else"}
+    )
+
+    def _add_dynamic(
+        tok: _Token,
+        end_off: int,
+        *,
+        method: str,
+        pattern_id: str,
+        reason: str,
+        warn: str | None = None,
+    ) -> None:
+        if warn:
+            warnings.append(warn)
+        dynamic_references.append(
+            {
+                "file": rel_path,
+                "line": tok.line,
+                "column": tok.column,
+                "method": method,
+                "pattern_id": pattern_id,
+                "flag_name": None,
+                "reference_type": "DYNAMIC",
+                "reason": reason,
+                "snippet": _extract_snippet(source, tok.start_offset, end_off),
+            }
         )
-        if is_member_access and (t0.value, t2.value) in verified_patterns:
-            spec = verified_patterns[(t0.value, t2.value)]
-            preceded_by_dot = (
-                i > 0 and tokens[i - 1].kind == "PUNCT" and tokens[i - 1].value == "."
+
+    i = 0
+    while i < n:
+        t0 = tokens[i]
+
+        # 1. Detect SDK aliasing / destructuring out of `flagsmith`
+        #    - `const { hasFeature } = flagsmith`
+        #    - `const f = flagsmith`
+        #    - `const fn = flagsmith.hasFeature` (without `(...)`)
+        if (
+            t0.kind == "PUNCT"
+            and t0.value == "="
+            and i + 1 < n
+            and tokens[i + 1].kind == "IDENT"
+            and tokens[i + 1].value == "flagsmith"
+        ):
+            prev_val = tokens[i - 1].value if i > 0 and tokens[i - 1].kind == "PUNCT" else None
+            if prev_val not in ("=", "!", "<", ">", "?"):
+                fs_tok = tokens[i + 1]
+                after_fs = tokens[i + 2] if i + 2 < n else None
+                is_direct_call_rhs = (
+                    after_fs is not None
+                    and (
+                        (
+                            after_fs.kind == "PUNCT"
+                            and after_fs.value == "."
+                            and i + 4 < n
+                            and tokens[i + 3].kind == "IDENT"
+                            and tokens[i + 4].kind == "PUNCT"
+                            and tokens[i + 4].value == "("
+                        )
+                        or (
+                            after_fs.kind == "PUNCT"
+                            and after_fs.value == "?"
+                            and i + 5 < n
+                            and tokens[i + 3].kind == "PUNCT"
+                            and tokens[i + 3].value == "."
+                            and tokens[i + 4].kind == "IDENT"
+                            and tokens[i + 5].kind == "PUNCT"
+                            and tokens[i + 5].value == "("
+                        )
+                    )
+                )
+                if not is_direct_call_rhs:
+                    if prev_val == "}":
+                        # Collect destructured identifiers from matching `{ ... }`
+                        brace_idx = i - 2
+                        while brace_idx >= 0 and not (
+                            tokens[brace_idx].kind == "PUNCT"
+                            and tokens[brace_idx].value == "{"
+                        ):
+                            brace_idx -= 1
+                        if brace_idx >= 0:
+                            j = brace_idx + 1
+                            while j < i - 1:
+                                if (
+                                    tokens[j].kind == "IDENT"
+                                    and (
+                                        j + 1 >= i - 1
+                                        or not (
+                                            tokens[j + 1].kind == "PUNCT"
+                                            and tokens[j + 1].value == ":"
+                                        )
+                                    )
+                                ):
+                                    aliased_methods.add(tokens[j].value)
+                                j += 1
+                        start_tok = tokens[brace_idx] if brace_idx >= 0 else fs_tok
+                        _add_dynamic(
+                            start_tok,
+                            fs_tok.end_offset,
+                            method="flagsmith(destructuring)",
+                            pattern_id="flagsmith-sdk-destructuring",
+                            reason="sdk_destructuring",
+                            warn=(
+                                f"Destructured Flagsmith SDK reference at "
+                                f"{rel_path}:{start_tok.line}:{start_tok.column}."
+                            ),
+                        )
+                    elif (
+                        after_fs is not None
+                        and after_fs.kind == "PUNCT"
+                        and after_fs.value == "."
+                        and i + 3 < n
+                        and tokens[i + 3].kind == "IDENT"
+                    ):
+                        # e.g. `const check = flagsmith.hasFeature;`
+                        if i > 0 and tokens[i - 1].kind == "IDENT":
+                            aliased_methods.add(tokens[i - 1].value)
+                        prop_tok = tokens[i + 3]
+                        _add_dynamic(
+                            fs_tok,
+                            prop_tok.end_offset,
+                            method=f"flagsmith.{prop_tok.value}",
+                            pattern_id="flagsmith-sdk-alias",
+                            reason="sdk_method_alias",
+                            warn=(
+                                f"Aliased Flagsmith SDK method reference at "
+                                f"{rel_path}:{fs_tok.line}:{fs_tok.column}."
+                            ),
+                        )
+                    else:
+                        if i > 0 and tokens[i - 1].kind == "IDENT":
+                            aliased_clients.add(tokens[i - 1].value)
+                        _add_dynamic(
+                            fs_tok,
+                            fs_tok.end_offset,
+                            method="flagsmith(alias)",
+                            pattern_id="flagsmith-sdk-alias",
+                            reason="sdk_alias",
+                            warn=(
+                                f"Aliased Flagsmith SDK client reference at "
+                                f"{rel_path}:{fs_tok.line}:{fs_tok.column}."
+                            ),
+                        )
+                    i += 2
+                    continue
+
+        # 2. Optional chaining member call: `flagsmith?.method(...)` or `<alias>?.method(...)`
+        if (
+            i + 4 < n
+            and t0.kind == "IDENT"
+            and (t0.value == "flagsmith" or t0.value in aliased_clients)
+            and tokens[i + 1].kind == "PUNCT"
+            and tokens[i + 1].value == "?"
+            and tokens[i + 2].kind == "PUNCT"
+            and tokens[i + 2].value == "."
+            and tokens[i + 3].kind == "IDENT"
+            and tokens[i + 4].kind == "PUNCT"
+            and tokens[i + 4].value == "("
+        ):
+            method_tok = tokens[i + 3]
+            _arg_tokens, close_idx = _extract_call_arguments(tokens, i + 4)
+            end_offset = tokens[close_idx].end_offset if close_idx is not None else len(source)
+            _add_dynamic(
+                t0,
+                end_offset,
+                method=f"{t0.value}?.{method_tok.value}",
+                pattern_id="flagsmith-optional-chaining",
+                reason="optional_chaining_sdk_call",
+                warn=(
+                    f"Optional-chaining Flagsmith call at {rel_path}:{t0.line}:{t0.column}."
+                ),
             )
+            i += 5
+            continue
+
+        # 3. Computed / bracket access on `flagsmith[...]`:
+        if (
+            i + 1 < n
+            and t0.kind == "IDENT"
+            and (t0.value == "flagsmith" or t0.value in aliased_clients)
+            and tokens[i + 1].kind == "PUNCT"
+            and tokens[i + 1].value == "["
+        ):
+            _add_dynamic(
+                t0,
+                tokens[i + 1].end_offset,
+                method=f"{t0.value}[...]",
+                pattern_id="flagsmith-computed-access",
+                reason="computed_sdk_access",
+                warn=(
+                    f"Computed Flagsmith bracket access at {rel_path}:{t0.line}:{t0.column}."
+                ),
+            )
+            i += 2
+            continue
+
+        # 4. Member call: `flagsmith.<method>(...)` or `<alias>.<method>(...)`
+        if (
+            i + 3 < n
+            and t0.kind == "IDENT"
+            and tokens[i + 1].kind == "PUNCT"
+            and tokens[i + 1].value == "."
+            and tokens[i + 2].kind == "IDENT"
+            and tokens[i + 3].kind == "PUNCT"
+            and tokens[i + 3].value == "("
+        ):
             arg_tokens, close_idx = _extract_call_arguments(tokens, i + 3)
             end_offset = tokens[close_idx].end_offset if close_idx is not None else len(source)
-            snippet = _extract_snippet(source, t0.start_offset, end_offset)
 
-            if close_idx is None:
-                warnings.append(
-                    f"Unterminated {spec.qualified_method}(...) call at {rel_path}:{t0.line}:{t0.column}."
+            if (t0.value, tokens[i + 2].value) in verified_patterns:
+                spec = verified_patterns[(t0.value, tokens[i + 2].value)]
+                preceded_by_dot = (
+                    i > 0 and tokens[i - 1].kind == "PUNCT" and tokens[i - 1].value == "."
                 )
-                dynamic_references.append(
-                    {
-                        "file": rel_path,
-                        "line": t0.line,
-                        "column": t0.column,
-                        "method": spec.qualified_method,
-                        "pattern_id": spec.pattern_id,
-                        "flag_name": None,
-                        "reference_type": "DYNAMIC",
-                        "reason": "unterminated_call",
-                        "snippet": snippet,
-                    }
+                snippet = _extract_snippet(source, t0.start_offset, end_offset)
+
+                if close_idx is None:
+                    _add_dynamic(
+                        t0,
+                        end_offset,
+                        method=spec.qualified_method,
+                        pattern_id=spec.pattern_id,
+                        reason="unterminated_call",
+                        warn=f"Unterminated {spec.qualified_method}(...) call at {rel_path}:{t0.line}:{t0.column}.",
+                    )
+                    i += 4
+                    continue
+
+                arg_groups = _split_top_level_args(arg_tokens)
+                is_single_static_string = (
+                    not preceded_by_dot
+                    and len(arg_groups) == 1
+                    and len(arg_groups[0]) == 1
+                    and arg_groups[0][0].kind == "STRING"
+                    and arg_groups[0][0].value != ""
+                )
+
+                if is_single_static_string:
+                    references.append(
+                        {
+                            "file": rel_path,
+                            "line": t0.line,
+                            "column": t0.column,
+                            "method": spec.qualified_method,
+                            "pattern_id": spec.pattern_id,
+                            "flag_name": arg_groups[0][0].value,
+                            "reference_type": "STATIC",
+                            "snippet": snippet,
+                        }
+                    )
+                else:
+                    reason = (
+                        "chained_object_access"
+                        if preceded_by_dot
+                        else "non_literal_or_uncertain_argument"
+                    )
+                    _add_dynamic(
+                        t0,
+                        end_offset,
+                        method=spec.qualified_method,
+                        pattern_id=spec.pattern_id,
+                        reason=reason,
+                        warn=(
+                            f"Uncertain chained call at {rel_path}:{t0.line}:{t0.column}: {snippet}"
+                            if preceded_by_dot
+                            else None
+                        ),
+                    )
+                i += 4
+                continue
+
+            if t0.value == "flagsmith" or t0.value in aliased_clients:
+                reason = (
+                    "aliased_sdk_call"
+                    if t0.value in aliased_clients
+                    else "unsupported_sdk_method"
+                )
+                _add_dynamic(
+                    t0,
+                    end_offset,
+                    method=f"{t0.value}.{tokens[i + 2].value}",
+                    pattern_id="flagsmith-unsupported-sdk-call",
+                    reason=reason,
+                    warn=(
+                        f"Unsupported/aliased Flagsmith SDK call '{t0.value}.{tokens[i + 2].value}(...)' "
+                        f"at {rel_path}:{t0.line}:{t0.column}."
+                    ),
                 )
                 i += 4
                 continue
 
-            arg_groups = _split_top_level_args(arg_tokens)
-            is_single_static_string = (
-                not preceded_by_dot
-                and len(arg_groups) == 1
-                and len(arg_groups[0]) == 1
-                and arg_groups[0][0].kind == "STRING"
-                and arg_groups[0][0].value != ""
+        # 5. Direct call to aliased/destructured Flagsmith method or wrapper receiving `flagsmith`
+        if (
+            i + 1 < n
+            and t0.kind == "IDENT"
+            and t0.value not in non_call_prefixes
+            and tokens[i + 1].kind == "PUNCT"
+            and tokens[i + 1].value == "("
+        ):
+            prev_ident = tokens[i - 1].value if i > 0 and tokens[i - 1].kind == "IDENT" else None
+            is_func_keyword_decl = prev_ident == "function" or (
+                i > 1
+                and tokens[i - 1].kind == "PUNCT"
+                and tokens[i - 1].value == "*"
+                and tokens[i - 2].kind == "IDENT"
+                and tokens[i - 2].value == "function"
             )
-
-            if is_single_static_string:
-                references.append(
-                    {
-                        "file": rel_path,
-                        "line": t0.line,
-                        "column": t0.column,
-                        "method": spec.qualified_method,
-                        "pattern_id": spec.pattern_id,
-                        "flag_name": arg_groups[0][0].value,
-                        "reference_type": "STATIC",
-                        "snippet": snippet,
-                    }
+            arg_tokens, close_idx = _extract_call_arguments(tokens, i + 1)
+            next_after_close = (
+                tokens[close_idx + 1] if close_idx is not None and close_idx + 1 < n else None
+            )
+            is_method_or_arrow_decl = next_after_close is not None and (
+                (next_after_close.kind == "PUNCT" and next_after_close.value == "{")
+                or (
+                    next_after_close.kind == "PUNCT"
+                    and next_after_close.value == "="
+                    and close_idx + 2 < n
+                    and tokens[close_idx + 2].kind == "PUNCT"
+                    and tokens[close_idx + 2].value == ">"
                 )
-            else:
-                reason = (
-                    "chained_object_access"
-                    if preceded_by_dot
-                    else "non_literal_or_uncertain_argument"
-                )
-                if preceded_by_dot:
-                    warnings.append(
-                        f"Uncertain chained call at {rel_path}:{t0.line}:{t0.column}: {snippet}"
+            )
+            if not is_func_keyword_decl and not is_method_or_arrow_decl:
+                end_offset = tokens[close_idx].end_offset if close_idx is not None else len(source)
+                if t0.value in aliased_methods and not (
+                    i > 0 and tokens[i - 1].kind == "PUNCT" and tokens[i - 1].value == "."
+                ):
+                    _add_dynamic(
+                        t0,
+                        end_offset,
+                        method=t0.value,
+                        pattern_id="flagsmith-aliased-method-call",
+                        reason="aliased_sdk_method_call",
+                        warn=(
+                            f"Aliased Flagsmith method call '{t0.value}(...)' at "
+                            f"{rel_path}:{t0.line}:{t0.column}."
+                        ),
                     )
-                dynamic_references.append(
-                    {
-                        "file": rel_path,
-                        "line": t0.line,
-                        "column": t0.column,
-                        "method": spec.qualified_method,
-                        "pattern_id": spec.pattern_id,
-                        "flag_name": None,
-                        "reference_type": "DYNAMIC",
-                        "reason": reason,
-                        "snippet": snippet,
-                    }
-                )
+                    i += 2
+                    continue
 
-            i += 4
-            continue
+                # Check if bare `flagsmith` is passed as an argument to wrapper call
+                passes_flagsmith_arg = False
+                for idx_a, a_tok in enumerate(arg_tokens):
+                    if a_tok.kind == "IDENT" and a_tok.value == "flagsmith":
+                        prev_dot = (
+                            idx_a > 0
+                            and arg_tokens[idx_a - 1].kind == "PUNCT"
+                            and arg_tokens[idx_a - 1].value == "."
+                        )
+                        next_dot_or_colon = idx_a + 1 < len(arg_tokens) and (
+                            (
+                                arg_tokens[idx_a + 1].kind == "PUNCT"
+                                and arg_tokens[idx_a + 1].value in (".", "?", ":")
+                            )
+                        )
+                        if not prev_dot and not next_dot_or_colon:
+                            passes_flagsmith_arg = True
+                            break
+
+                if passes_flagsmith_arg:
+                    _add_dynamic(
+                        t0,
+                        end_offset,
+                        method=f"{t0.value}(flagsmith,...)",
+                        pattern_id="flagsmith-wrapper-call",
+                        reason="indirect_wrapper_call",
+                        warn=(
+                            f"Indirect wrapper call receiving flagsmith at "
+                            f"{rel_path}:{t0.line}:{t0.column}."
+                        ),
+                    )
+                    i += 2
+                    continue
 
         i += 1
 

@@ -27,6 +27,7 @@ import hmac
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -41,6 +42,57 @@ import guard  # noqa: E402
 import transform  # noqa: E402
 
 DEFAULT_GIT_TIMEOUT_SECONDS = 15.0
+PROTECTED_BRANCHES: frozenset[str] = frozenset(
+    {"main", "master", "develop", "prod", "production"}
+)
+
+
+def build_branch_name(flag_name: str, plan_digest: str) -> str:
+    """Build a deterministic, non-protected cleanup branch name."""
+    safe_slug = re.sub(r"[^a-z0-9_-]+", "-", flag_name.lower()).strip("-") or "flag"
+    return f"flagfree/retire-{safe_slug}-{plan_digest[:8]}"
+
+
+def _prepare_cleanup_branch(
+    repo_root: Path,
+    flag_name: str,
+    plan_digest: str,
+    *,
+    branch_name: str | None = None,
+) -> str:
+    """Create and check out a dedicated non-protected branch before writing source edits."""
+    target_branch = branch_name or build_branch_name(flag_name, plan_digest)
+    if not isinstance(target_branch, str) or not target_branch.strip():
+        raise ApplyGitError("Cleanup branch name must be a non-empty string.")
+    if any(ch.isspace() for ch in target_branch) or target_branch.startswith("-"):
+        raise ApplyGitError(f"Unsafe cleanup branch name: {target_branch!r}.")
+    if target_branch.lower() in PROTECTED_BRANCHES:
+        raise ApplyGitError(
+            f"Refusing to apply transformations directly on protected branch {target_branch!r}."
+        )
+
+    current_branch = _run_git(repo_root, ["rev-parse", "--abbrev-ref", "HEAD"]).strip()
+    if not current_branch or current_branch == "HEAD":
+        raise ApplyGitError(
+            "Repository is in detached HEAD state; checkout a base branch before applying."
+        )
+    if current_branch == target_branch:
+        return target_branch
+
+    ref_check = subprocess.run(
+        ["git", "-C", str(repo_root), "show-ref", "--verify", "--quiet", f"refs/heads/{target_branch}"],
+        capture_output=True,
+        text=True,
+        check=False,
+        shell=False,
+    )
+    if ref_check.returncode == 0:
+        raise ApplyGitError(
+            f"Cleanup branch {target_branch!r} already exists; refusing to overwrite."
+        )
+
+    _run_git(repo_root, ["checkout", "-b", target_branch])
+    return target_branch
 
 
 class ApplyError(Exception):
@@ -299,6 +351,8 @@ def apply_transformation_plan(
     expected_project_id: int | None = None,
     expected_environment_id: int | None = None,
     dry_run: bool = False,
+    branch_name: str | None = None,
+    create_branch: bool = True,
 ) -> dict[str, Any]:
     """Validate preconditions and apply (or dry-run) an approved transformation plan."""
     root_path = Path(repo_root)
@@ -376,6 +430,15 @@ def apply_transformation_plan(
             "files_written": [],
         }
 
+    active_branch = _run_git(root_path, ["rev-parse", "--abbrev-ref", "HEAD"]).strip()
+    if create_branch:
+        active_branch = _prepare_cleanup_branch(
+            root_path,
+            plan["flag"]["flag_name"],
+            verified_digest,
+            branch_name=branch_name,
+        )
+
     written_items: list[dict[str, Any]] = []
     try:
         for item in staged:
@@ -400,6 +463,7 @@ def apply_transformation_plan(
         "status": "APPLIED",
         "plan_digest": verified_digest,
         "base_commit": head_commit,
+        "branch": active_branch,
         "flag_name": plan["flag"]["flag_name"],
         "target": plan["target"],
         "files_written": [

@@ -112,6 +112,7 @@ def _mock_cli_sequence(
     envs=SAMPLE_ENVIRONMENTS,
     features=SAMPLE_FEATURES,
     env_flags=SAMPLE_ENV_FLAGS,
+    prod_env_flags=SAMPLE_ENV_FLAGS,
 ) -> list[subprocess.CompletedProcess[str]]:
     return [
         _completed_process(stdout=json.dumps(config)),
@@ -120,6 +121,7 @@ def _mock_cli_sequence(
         _completed_process(stdout=json.dumps(envs)),
         _completed_process(stdout=json.dumps(features)),
         _completed_process(stdout=json.dumps(env_flags)),
+        _completed_process(stdout=json.dumps(prod_env_flags)),
     ]
 
 
@@ -422,6 +424,8 @@ class InventoryTests(unittest.TestCase):
         self.assertEqual(len(collected["features"]), 1)
         self.assertEqual(collected["target"]["project"]["id"], 56426)
         self.assertEqual(collected["target"]["environment"]["id"], 120700)
+        self.assertTrue(collected["environment_coverage"]["complete"])
+        self.assertEqual(collected["environment_coverage"]["inspected_environments"], 2)
 
         with tempfile.TemporaryDirectory() as tmp:
             out_path = Path(tmp) / "nested" / "inventory.json"
@@ -432,9 +436,37 @@ class InventoryTests(unittest.TestCase):
             raw_written = out_path.read_text(encoding="utf-8")
             self.assertNotIn("FAKE_CLIENT_SDK_KEY_DO_NOT_SAVE", raw_written)
             self.assertNotIn("FAKE_DEV_API_KEY_SECRET", raw_written)
+            self.assertNotIn("FAKE_PROD_API_KEY_SECRET", raw_written)
             self.assertNotIn("api_key", raw_written)
             written = json.loads(raw_written)
             self.assertEqual(written, collected)
+
+    @patch("inventory.subprocess.run")
+    def test_project_environment_coverage_handles_failure_and_redacts_api_key(self, mock_run) -> None:
+        mock_run.side_effect = [
+            _completed_process(stdout=json.dumps(SAMPLE_ENV_FLAGS)),
+            _completed_process(
+                stdout="",
+                stderr="Auth failed for key FAKE_PROD_API_KEY_SECRET and ser.AbCdEfGhIjKlMnOpQrStUvWx",
+                returncode=1,
+            ),
+        ]
+
+        coverage = inventory.fetch_project_environment_coverage(
+            56426,
+            env_records=SAMPLE_ENVIRONMENTS,
+        )
+
+        self.assertFalse(coverage["complete"])
+        self.assertEqual(coverage["total_environments"], 2)
+        self.assertEqual(coverage["inspected_environments"], 1)
+        self.assertEqual(len(coverage["missing_environments"]), 1)
+        self.assertEqual(coverage["missing_environments"][0]["name"], "Production")
+        serialized = json.dumps(coverage)
+        self.assertNotIn("FAKE_DEV_API_KEY_SECRET", serialized)
+        self.assertNotIn("FAKE_PROD_API_KEY_SECRET", serialized)
+        self.assertNotIn("AbCdEfGhIjKlMnOpQrStUvWx", serialized)
+        self.assertIn("<REDACTED>", serialized)
 
 
 if __name__ == "__main__":

@@ -7,7 +7,7 @@
   - `recast` tracks original source token slices and comments per AST node and reprints only modified subtrees, preserving surrounding formatting, indentation, quotes, and comments.
 
 ## Supported Syntax & Transformations
-1. `if (flagsmith.hasFeature("flag_name")) { ... } [else { ... }]` (including `else if` alternates).
+1. `if (flagsmith.hasFeature("flag_name")) { ... } [else { ... }]` (including `else if` alternates), safely pruning provably unreachable trailing statements when the selected branch unconditionally terminates (`return`, `throw`, `break`, `continue`) while preserving hoisted `function`/`var` or prior-referenced lexical declarations.
 2. Negated static checks (`!flagsmith.hasFeature("flag_name")`) in `if`, ternary, and JSX child conditionals.
 3. Simple ternary expressions (`flagsmith.hasFeature("flag_name") ? consequent : alternate`).
 4. Simple JSX child conditional rendering (`{flagsmith.hasFeature("flag_name") && <Component />}` and `{flagsmith.hasFeature("flag_name") ? <A /> : <B />}` / `null`).

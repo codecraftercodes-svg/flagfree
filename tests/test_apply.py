@@ -132,6 +132,8 @@ class ApplyTests(unittest.TestCase):
 
             self.assertEqual(report["status"], "APPLIED")
             self.assertEqual(len(report["files_written"]), 2)
+            self.assertTrue(report["branch"].startswith("flagfree/retire-promo_banner-"))
+            self.assertEqual(_git(repo, "rev-parse", "--abbrev-ref", "HEAD"), report["branch"])
 
             a_after = (repo / "src/a.js").read_bytes()
             b_after = (repo / "src/b.js").read_bytes()

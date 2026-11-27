@@ -26,6 +26,56 @@ TRANSFORM_DIGEST = "b" * 64
 EXPECTED_BRANCH = f"flagfree/retire-promo_banner-{TRANSFORM_DIGEST[:8]}"
 
 
+def _coverage(
+    *,
+    complete: bool = True,
+    flag_name: str = "promo_banner",
+    prod_enabled: bool = False,
+    prod_seg_overrides: int = 0,
+) -> dict:
+    return {
+        "project_id": 56426,
+        "complete": complete,
+        "total_environments": 2,
+        "inspected_environments": 2 if complete else 1,
+        "missing_environments": [] if complete else [{"id": 120701, "name": "Production", "reason": "cli_error"}],
+        "environments": [
+            {
+                "id": 120700,
+                "name": "Development",
+                "inspected": True,
+                "flag_count": 1,
+                "flags": {
+                    flag_name: {
+                        "enabled": False,
+                        "segment_overrides": 0,
+                        "identity_overrides": 0,
+                        "code_references": 0,
+                    }
+                },
+            },
+            {
+                "id": 120701,
+                "name": "Production",
+                "inspected": complete,
+                "flag_count": 1 if complete else 0,
+                "flags": (
+                    {
+                        flag_name: {
+                            "enabled": prod_enabled,
+                            "segment_overrides": prod_seg_overrides,
+                            "identity_overrides": 0,
+                            "code_references": 0,
+                        }
+                    }
+                    if complete
+                    else {}
+                ),
+            },
+        ],
+    }
+
+
 def _make_target(
     *,
     org_id: int = 42135,
@@ -70,6 +120,9 @@ def _make_archival_plan(
                 "feature_id": feature_id,
                 "action_type": "archive_flagsmith_feature",
                 "cli_command_template": f"flagsmith feature update {flag_name} --archive",
+                "scope": "project_wide",
+                "affects_all_environments": True,
+                "project_wide_impact_notice": "Archival is project-wide across all environments.",
                 "reversible": True,
                 "target_classification": "REMOVE",
                 "target": copy.deepcopy(target),
@@ -254,6 +307,7 @@ class ArchiveTests(unittest.TestCase):
                 patch("archive.inventory_mod.fetch_features", return_value=_active_feature()),
                 patch("archive.fetch_features_including_archived", return_value=_active_feature()),
                 patch("archive.inventory_mod.fetch_environment_flags", return_value=_env_flag()),
+                patch("archive.inventory_mod.fetch_project_environment_coverage", return_value=_coverage()),
             ):
                 with patch("archive.github.inspect_pr_status", return_value=_merged_pr(state="OPEN", merged=False)):
                     with self.assertRaises(archive_mod.ArchivalPreconditionError):
@@ -410,6 +464,7 @@ class ArchiveTests(unittest.TestCase):
                 patch("archive.inventory_mod.fetch_features", return_value=_active_feature()),
                 patch("archive.fetch_features_including_archived", return_value=_active_feature()),
                 patch("archive.inventory_mod.fetch_environment_flags", return_value=_env_flag()),
+                patch("archive.inventory_mod.fetch_project_environment_coverage", return_value=_coverage()),
             ):
                 # Remaining static reference
                 with self.assertRaises(archive_mod.ArchivalPreconditionError):
@@ -452,6 +507,7 @@ class ArchiveTests(unittest.TestCase):
                 patch("archive.inventory_mod.fetch_features", return_value=_active_feature()),
                 patch("archive.fetch_features_including_archived", return_value=_active_feature()),
                 patch("archive.inventory_mod.fetch_environment_flags", return_value=_env_flag()),
+                patch("archive.inventory_mod.fetch_project_environment_coverage", return_value=_coverage()),
                 patch("archive.github.inspect_pr_status", return_value=_merged_pr()),
             ):
                 # CLI archival command fails
@@ -492,6 +548,7 @@ class ArchiveTests(unittest.TestCase):
                     side_effect=[_active_feature(), _active_feature()],
                 ),
                 patch("archive.inventory_mod.fetch_environment_flags", return_value=_env_flag()),
+                patch("archive.inventory_mod.fetch_project_environment_coverage", return_value=_coverage()),
                 patch("archive.github.inspect_pr_status", return_value=_merged_pr()),
                 patch("archive.subprocess.run", side_effect=fake_subproc),
             ):
@@ -532,6 +589,7 @@ class ArchiveTests(unittest.TestCase):
                     side_effect=[_active_feature(), _active_feature()],  # still present in archived list
                 ),
                 patch("archive.inventory_mod.fetch_environment_flags", return_value=_env_flag()),
+                patch("archive.inventory_mod.fetch_project_environment_coverage", return_value=_coverage()),
                 patch("archive.github.inspect_pr_status", return_value=_merged_pr()),
                 patch("archive.subprocess.run", side_effect=fake_subproc),
             ):
@@ -561,6 +619,38 @@ class ArchiveTests(unittest.TestCase):
             chain = audit.verify_audit_chain(audit_path)
             self.assertTrue(chain["valid"])
             self.assertEqual(chain["event_count"], 1)
+            self.assertEqual(res["scope"], "project_wide")
+
+    def test_incomplete_or_divergent_project_coverage_returns_actionable_review_without_archiving(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            plan = _make_archival_plan()
+            plan_path, repo_root, audit_path, digest = self._setup_workspace(Path(tmp), plan)
+
+            for cov in (_coverage(complete=False), _coverage(prod_enabled=True), _coverage(prod_seg_overrides=1)):
+                with (
+                    patch("archive.inventory_mod.fetch_target_identity", return_value=_make_target()),
+                    patch("archive.inventory_mod.fetch_features", return_value=_active_feature()),
+                    patch("archive.fetch_features_including_archived", return_value=_active_feature()),
+                    patch("archive.inventory_mod.fetch_environment_flags", return_value=_env_flag()),
+                    patch("archive.inventory_mod.fetch_project_environment_coverage", return_value=cov),
+                    patch("archive.subprocess.run") as mock_run,
+                ):
+                    res = archive_mod.archive_feature_after_merge(
+                        plan_path,
+                        flag_name="promo_banner",
+                        archival_approval_digest=digest,
+                        separate_archival_approved=True,
+                        transformation_approval_digest=TRANSFORM_DIGEST,
+                        pr_ref=77,
+                        expected_repo=EXPECTED_REPO,
+                        repo_root=repo_root,
+                        audit_log_path=audit_path,
+                    )
+                    self.assertEqual(res["status"], "REVIEW")
+                    self.assertEqual(res["scope"], "project_wide")
+                    self.assertEqual(res["post_archive_verification"]["outcome"], "REVIEW")
+                    self.assertFalse(mock_run.called)
+            self.assertTrue(audit.verify_audit_chain(audit_path)["valid"])
 
 
 if __name__ == "__main__":

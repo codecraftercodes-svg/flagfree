@@ -317,6 +317,68 @@ class ClassifyTests(unittest.TestCase):
         report = classify.classify_inventory(inv, _make_scan_report())
         self.assertEqual(report["target"], inv["target"])
 
+    def test_cross_environment_coverage_forces_review_on_gaps_or_prod_state(self) -> None:
+        feature = _make_feature("legacy_flag", project_enabled=False, env_enabled=False)
+
+        # Incomplete coverage -> REVIEW even with retirement intent
+        inv_incomplete = _make_inventory(feature)
+        inv_incomplete["environment_coverage"] = {
+            "project_id": 56426,
+            "complete": False,
+            "total_environments": 2,
+            "inspected_environments": 1,
+            "missing_environments": [{"id": 120701, "name": "Production", "reason": "timeout"}],
+            "environments": [
+                {"id": 120700, "name": "Development", "inspected": True, "flags": {"legacy_flag": feature["environment_flag"]}},
+                {"id": 120701, "name": "Production", "inspected": False, "flags": {}},
+            ],
+        }
+        res_inc = classify.classify_inventory(inv_incomplete, _make_scan_report(), retirement_intents=["legacy_flag"])
+        self.assertEqual(res_inc["classifications"][0]["classification"], "REVIEW")
+
+        # Active override in Production -> REVIEW even though Development is clean
+        prod_override = {**feature["environment_flag"], "segment_overrides": 1}
+        inv_override = _make_inventory(feature)
+        inv_override["environment_coverage"] = {
+            "project_id": 56426,
+            "complete": True,
+            "total_environments": 2,
+            "inspected_environments": 2,
+            "missing_environments": [],
+            "environments": [
+                {"id": 120700, "name": "Development", "inspected": True, "flags": {"legacy_flag": feature["environment_flag"]}},
+                {"id": 120701, "name": "Production", "inspected": True, "flags": {"legacy_flag": prod_override}},
+            ],
+        }
+        res_ovr = classify.classify_inventory(inv_override, _make_scan_report(), retirement_intents=["legacy_flag"])
+        self.assertEqual(res_ovr["classifications"][0]["classification"], "REVIEW")
+
+        # Clean across both environments -> REMOVE allowed
+        inv_clean = _make_inventory(feature)
+        inv_clean["environment_coverage"] = {
+            "project_id": 56426,
+            "complete": True,
+            "total_environments": 2,
+            "inspected_environments": 2,
+            "missing_environments": [],
+            "environments": [
+                {"id": 120700, "name": "Development", "inspected": True, "flags": {"legacy_flag": feature["environment_flag"]}},
+                {"id": 120701, "name": "Production", "inspected": True, "flags": {"legacy_flag": feature["environment_flag"]}},
+            ],
+        }
+        res_clean = classify.classify_inventory(inv_clean, _make_scan_report(), retirement_intents=["legacy_flag"])
+        self.assertEqual(res_clean["classifications"][0]["classification"], "REMOVE")
+
+    def test_inventory_warnings_propagate_to_classification_report_and_summary(self) -> None:
+        inv = _make_inventory(_make_feature("alpha_flag"))
+        inv["warnings"] = [
+            "Target project display name mismatch for authoritative project ID 101."
+        ]
+        report = classify.classify_inventory(inv, _make_scan_report())
+        self.assertEqual(report["warnings"], inv["warnings"])
+        summary_text = classify._format_summary(report)
+        self.assertIn("Warning: Target project display name mismatch", summary_text)
+
 
 if __name__ == "__main__":
     unittest.main()

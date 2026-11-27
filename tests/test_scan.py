@@ -203,6 +203,53 @@ class ScanTests(unittest.TestCase):
             self.assertEqual(payload["references"][0]["file"], "index.js")
             self.assertEqual(payload["references"][0]["flag_name"], "cli_flag")
 
+    def test_aliases_destructuring_optional_chaining_and_wrappers_mark_dynamic(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._write(
+                root,
+                "src/alias.js",
+                (
+                    "export function evaluateAlias(flagsmith) {\n"
+                    "  const client = flagsmith;\n"
+                    '  return client.hasFeature("aliased_flag");\n'
+                    "}\n"
+                ),
+            )
+            self._write(
+                root,
+                "src/destructure.js",
+                (
+                    "export function evaluateDestructure(flagsmith) {\n"
+                    "  const { hasFeature } = flagsmith;\n"
+                    '  return hasFeature("destructured_flag");\n'
+                    "}\n"
+                ),
+            )
+            self._write(
+                root,
+                "src/wrapper.js",
+                (
+                    "function checkFlag(client, name) { return Boolean(client); }\n"
+                    "export function run(flagsmith) {\n"
+                    '  const a = flagsmith?.hasFeature("optional_flag");\n'
+                    '  const b = flagsmith.getValue("value_flag");\n'
+                    '  return a || b || checkFlag(flagsmith, "wrapped_flag");\n'
+                    "}\n"
+                ),
+            )
+
+            report = scan.build_scan_report(root)
+            self.assertEqual(report["references"], [])
+            reasons = {item.get("reason") for item in report["dynamic_references"]}
+            self.assertIn("sdk_alias", reasons)
+            self.assertIn("aliased_sdk_call", reasons)
+            self.assertIn("sdk_destructuring", reasons)
+            self.assertIn("aliased_sdk_method_call", reasons)
+            self.assertIn("optional_chaining_sdk_call", reasons)
+            self.assertIn("unsupported_sdk_method", reasons)
+            self.assertIn("indirect_wrapper_call", reasons)
+
 
 if __name__ == "__main__":
     unittest.main()

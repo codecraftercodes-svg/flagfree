@@ -147,7 +147,7 @@ class MockProviders:
                 return subprocess.CompletedProcess(cmd, 0, json.dumps(active), "")
             if sub == ["feature", "list", "--include-archived", "--json"]:
                 return subprocess.CompletedProcess(cmd, 0, json.dumps(self.features), "")
-            if sub == ["flag", "list", "--json"]:
+            if sub[:3] == ["flag", "list", "--json"]:
                 return subprocess.CompletedProcess(cmd, 0, json.dumps(self.env_flags), "")
             if sub == ["feature", "update", "legacy_promo", "--archive"]:
                 self.archived = True

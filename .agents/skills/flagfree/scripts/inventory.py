@@ -138,6 +138,72 @@ def _assert_no_secrets(obj: Any, path: str = "inventory") -> None:
                 )
 
 
+_REDACTED_CLI_FLAGS = frozenset(
+    {
+        "-e",
+        "--environment",
+        "--api-key",
+        "--token",
+        "-t",
+        "--secret",
+        "-k",
+    }
+)
+
+
+def _extract_passed_secrets(cmd: Sequence[str]) -> list[str]:
+    """Return sensitive option values present in a CLI argv sequence."""
+    secrets: list[str] = []
+    idx = 0
+    while idx < len(cmd):
+        token = cmd[idx]
+        lowered = token.lower()
+        if lowered in _REDACTED_CLI_FLAGS and idx + 1 < len(cmd):
+            secrets.append(cmd[idx + 1])
+            idx += 2
+            continue
+        if "=" in token:
+            opt, _, val = token.partition("=")
+            if opt.lower() in _REDACTED_CLI_FLAGS and val:
+                secrets.append(val)
+        idx += 1
+    return secrets
+
+
+def _format_redacted_command(cmd: Sequence[str]) -> str:
+    """Format CLI arguments while redacting any environment keys or tokens."""
+    redacted: list[str] = []
+    idx = 0
+    while idx < len(cmd):
+        token = cmd[idx]
+        lowered = token.lower()
+        if lowered in _REDACTED_CLI_FLAGS and idx + 1 < len(cmd):
+            redacted.append(token)
+            redacted.append("<REDACTED>")
+            idx += 2
+            continue
+        if "=" in token:
+            opt, _, val = token.partition("=")
+            if opt.lower() in _REDACTED_CLI_FLAGS and val:
+                redacted.append(f"{opt}=<REDACTED>")
+                idx += 1
+                continue
+        redacted.append(token)
+        idx += 1
+    return " ".join(redacted)
+
+
+def _redact_secrets_in_text(text: str, extra_secrets: Sequence[str] = ()) -> str:
+    """Scrub secret values and known token patterns from error messages."""
+    redacted = text
+    for secret in extra_secrets:
+        if isinstance(secret, str) and secret:
+            redacted = redacted.replace(secret, "<REDACTED>")
+    for pattern in _SECRET_VALUE_PATTERNS:
+        redacted = pattern.sub("<REDACTED>", redacted)
+    return redacted
+
+
 def _normalize_cli_args(args: Sequence[str], executable: str) -> list[str]:
     """Validate CLI argument sequence and ensure a list command without shell=True."""
     if isinstance(args, (str, bytes)) or not isinstance(args, Sequence):
@@ -183,6 +249,8 @@ def run_flagsmith_command(
         raise FlagsmithCommandError(f"Timeout must be positive, got {timeout!r}.")
 
     cmd = _normalize_cli_args(args, executable)
+    redacted_cmd = _format_redacted_command(cmd)
+    passed_secrets = _extract_passed_secrets(cmd)
 
     try:
         completed = subprocess.run(
@@ -202,38 +270,41 @@ def run_flagsmith_command(
         ) from exc
     except subprocess.TimeoutExpired as exc:
         raise FlagsmithTimeoutError(
-            f"Flagsmith CLI command {' '.join(cmd)!r} timed out after {timeout}s."
+            f"Flagsmith CLI command {redacted_cmd!r} timed out after {timeout}s."
         ) from exc
     except OSError as exc:
+        safe_err = _redact_secrets_in_text(str(exc), passed_secrets)
         raise FlagsmithCommandError(
-            f"Failed to execute Flagsmith CLI command {' '.join(cmd)!r}: {exc}"
+            f"Failed to execute Flagsmith CLI command {redacted_cmd!r}: {safe_err}"
         ) from exc
 
     if completed.returncode != 0:
-        stderr_summary = (completed.stderr or "").strip()
+        stderr_summary = _redact_secrets_in_text(
+            (completed.stderr or "").strip(), passed_secrets
+        )
         detail = f": {stderr_summary}" if stderr_summary else ""
         raise FlagsmithCommandError(
-            f"Flagsmith CLI command {' '.join(cmd)!r} failed with exit code "
+            f"Flagsmith CLI command {redacted_cmd!r} failed with exit code "
             f"{completed.returncode}{detail}"
         )
 
     stdout = (completed.stdout or "").strip()
     if not stdout:
         raise FlagsmithResponseError(
-            f"Flagsmith CLI command {' '.join(cmd)!r} returned empty output."
+            f"Flagsmith CLI command {redacted_cmd!r} returned empty output."
         )
 
     try:
         parsed = json.loads(stdout)
     except json.JSONDecodeError as exc:
         raise FlagsmithResponseError(
-            f"Flagsmith CLI command {' '.join(cmd)!r} returned invalid JSON at "
+            f"Flagsmith CLI command {redacted_cmd!r} returned invalid JSON at "
             f"line {exc.lineno}, column {exc.colno}: {exc.msg}"
         ) from exc
 
     if not isinstance(parsed, (list, dict)):
         raise FlagsmithResponseError(
-            f"Unexpected top-level JSON structure from {' '.join(cmd)!r}: "
+            f"Unexpected top-level JSON structure from {redacted_cmd!r}: "
             f"expected list or object, got {type(parsed).__name__}."
         )
 
@@ -374,17 +445,13 @@ def _resolve_environment_record(
     return matches[0]
 
 
-def fetch_target_identity(
+def _fetch_target_context(
     *,
     timeout: float = DEFAULT_TIMEOUT_SECONDS,
     executable: str = DEFAULT_EXECUTABLE,
-) -> dict[str, Any]:
-    """Resolve non-secret Flagsmith organisation, project, and environment target identity.
-
-    Uses read-only CLI commands (``config``, ``project list``, ``organisation list``,
-    ``environment list``), verifies that the resolved environment belongs to the
-    resolved project, and discards all credentials, SDK keys, and raw config output.
-    """
+    warnings_out: list[str] | None = None,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Resolve verified target identity and return raw project environment records in memory."""
     config_payload = run_flagsmith_command(
         CONFIG_ARGS,
         timeout=timeout,
@@ -409,8 +476,19 @@ def fetch_target_identity(
         )
 
     project_selector = project_cfg.get("value")
+    if not _is_positive_int(project_selector):
+        raise FlagsmithTargetError(
+            "Active Flagsmith project ID in 'flagsmith config --json' must be a positive integer."
+        )
     project_name_hint = project_cfg.get("name")
+
     org_selector = org_cfg.get("value") if isinstance(org_cfg, Mapping) else None
+    org_name_hint = org_cfg.get("name") if isinstance(org_cfg, Mapping) else None
+    if org_selector is not None and not _is_positive_int(org_selector):
+        raise FlagsmithTargetError(
+            "Active Flagsmith organisation ID in 'flagsmith config --json' must be a positive integer."
+        )
+
     env_name_hint = env_cfg.get("name")
     env_key_from_config = env_cfg.get("value")
 
@@ -430,19 +508,25 @@ def fetch_target_identity(
     project_identity = _extract_identity_fields(matched_project, "project")
 
     if (
-        _is_positive_int(project_selector)
-        and isinstance(project_name_hint, str)
+        isinstance(project_name_hint, str)
         and project_name_hint.strip()
-        and matched_project.get("name") != project_name_hint
+        and project_identity["name"] != project_name_hint
     ):
-        raise FlagsmithTargetError(
-            "Configured project name conflicts with project ID lookup in Flagsmith."
+        warning_msg = (
+            f"Target project display name mismatch for authoritative project ID "
+            f"{project_identity['id']}: flagsmith config reports {project_name_hint!r}, "
+            f"while Flagsmith project list reports {project_identity['name']!r}. "
+            f"Using authoritative project identity (id={project_identity['id']}, "
+            f"name={project_identity['name']!r})."
         )
+        if warnings_out is not None:
+            warnings_out.append(warning_msg)
 
     project_org_id = matched_project.get("organisation")
-    if not _is_positive_int(project_org_id) and org_selector is None:
+    if not _is_positive_int(project_org_id):
         raise FlagsmithTargetError(
-            f"Missing organisation identity for project {project_identity['name']!r}."
+            f"Missing or invalid organisation ID for project {project_identity['name']!r} "
+            f"(id={project_identity['id']})."
         )
 
     orgs_raw = run_flagsmith_command(
@@ -463,11 +547,26 @@ def fetch_target_identity(
     )
     org_identity = _extract_identity_fields(matched_org, "organisation")
 
-    if _is_positive_int(project_org_id) and org_identity["id"] != project_org_id:
+    if org_identity["id"] != project_org_id:
         raise FlagsmithTargetError(
             f"Configured organisation id={org_identity['id']} does not match "
             f"project organisation id={project_org_id}."
         )
+
+    if (
+        isinstance(org_name_hint, str)
+        and org_name_hint.strip()
+        and org_identity["name"] != org_name_hint
+    ):
+        warning_msg = (
+            f"Target organisation display name mismatch for authoritative organisation ID "
+            f"{org_identity['id']}: flagsmith config reports {org_name_hint!r}, "
+            f"while Flagsmith organisation list reports {org_identity['name']!r}. "
+            f"Using authoritative organisation identity (id={org_identity['id']}, "
+            f"name={org_identity['name']!r})."
+        )
+        if warnings_out is not None:
+            warnings_out.append(warning_msg)
 
     envs_raw = run_flagsmith_command(
         ENVIRONMENT_LIST_ARGS,
@@ -498,6 +597,21 @@ def fetch_target_identity(
         "environment": env_identity,
     }
     _assert_no_secrets(target, "target")
+    return target, envs
+
+
+def fetch_target_identity(
+    *,
+    timeout: float = DEFAULT_TIMEOUT_SECONDS,
+    executable: str = DEFAULT_EXECUTABLE,
+) -> dict[str, Any]:
+    """Resolve non-secret Flagsmith organisation, project, and environment target identity.
+
+    Uses read-only CLI commands (``config``, ``project list``, ``organisation list``,
+    ``environment list``), verifies that the resolved environment belongs to the
+    resolved project, and discards all credentials, SDK keys, and raw config output.
+    """
+    target, _envs = _fetch_target_context(timeout=timeout, executable=executable)
     return target
 
 
@@ -520,21 +634,165 @@ def fetch_features(
 
 
 def fetch_environment_flags(
+    environment_key: str | None = None,
     *,
     timeout: float = DEFAULT_TIMEOUT_SECONDS,
     executable: str = DEFAULT_EXECUTABLE,
 ) -> list[dict[str, Any]]:
     """Fetch environment-level flag states via ``flagsmith flag list --json``."""
+    args: tuple[str, ...]
+    label: str
+    if environment_key is None:
+        args = FLAG_LIST_ARGS
+        label = "flagsmith flag list --json"
+    else:
+        if not isinstance(environment_key, str) or not environment_key.strip():
+            raise FlagsmithCommandError("environment_key must be a non-empty string.")
+        args = (*FLAG_LIST_ARGS, "-e", environment_key)
+        label = "flagsmith flag list --json -e <REDACTED>"
+
     payload = run_flagsmith_command(
-        FLAG_LIST_ARGS,
+        args,
         timeout=timeout,
         executable=executable,
     )
     return _validate_record_list(
         payload,
-        command_label="flagsmith flag list --json",
+        command_label=label,
         key_field="feature",
     )
+
+
+def fetch_project_environment_coverage(
+    project_id: int,
+    *,
+    env_records: Sequence[Mapping[str, Any]] | None = None,
+    pre_fetched_flags_by_env_id: Mapping[int, Sequence[Mapping[str, Any]]] | None = None,
+    timeout: float = DEFAULT_TIMEOUT_SECONDS,
+    executable: str = DEFAULT_EXECUTABLE,
+) -> dict[str, Any]:
+    """Inspect flag state and overrides across every environment of the target project.
+
+    Uses ``flagsmith environment list --json`` and ``flagsmith flag list --json -e <api_key>``
+    in memory only. API keys are never persisted or included in errors.
+    """
+    if not _is_positive_int(project_id):
+        raise FlagsmithTargetError(
+            f"project_id must be a positive integer, got {project_id!r}."
+        )
+
+    if env_records is None:
+        envs_raw = run_flagsmith_command(
+            ENVIRONMENT_LIST_ARGS,
+            timeout=timeout,
+            executable=executable,
+        )
+        all_envs = _validate_record_list(
+            envs_raw, command_label="flagsmith environment list --json"
+        )
+    else:
+        all_envs = _validate_record_list(
+            list(env_records), command_label="flagsmith environment list --json"
+        )
+
+    project_envs = [rec for rec in all_envs if rec.get("project") == project_id]
+    project_envs.sort(
+        key=lambda rec: (
+            rec.get("id") if isinstance(rec.get("id"), int) else 0,
+            str(rec.get("name") or ""),
+        )
+    )
+
+    pre_fetched = pre_fetched_flags_by_env_id or {}
+    env_summaries: list[dict[str, Any]] = []
+    missing_environments: list[dict[str, Any]] = []
+
+    for rec in project_envs:
+        identity = _extract_identity_fields(rec, "environment")
+        env_id = identity["id"]
+        entry: dict[str, Any] = {
+            **identity,
+            "inspected": False,
+            "flag_count": 0,
+            "flags": {},
+        }
+
+        if env_id in pre_fetched:
+            raw_flags = copy.deepcopy(list(pre_fetched[env_id]))
+            try:
+                indexed = _index_by_key(
+                    raw_flags,
+                    key_field="feature",
+                    record_label=f"environment {identity['name']!r} flag",
+                )
+            except InventoryError as exc:
+                entry["error"] = str(exc)
+                missing_environments.append({**identity, "reason": str(exc)})
+            else:
+                flags_map = {
+                    name: {k: v for k, v in flag_rec.items() if k != "feature"}
+                    for name, flag_rec in sorted(indexed.items())
+                }
+                _assert_no_secrets(flags_map, f"environment_coverage.{identity['name']}.flags")
+                entry["inspected"] = True
+                entry["flag_count"] = len(flags_map)
+                entry["flags"] = flags_map
+            env_summaries.append(entry)
+            continue
+
+        api_key = rec.get("api_key")
+        if not isinstance(api_key, str) or not api_key.strip():
+            reason = "missing_environment_api_key"
+            entry["error"] = "Environment record lacks an API key for CLI inspection."
+            missing_environments.append({**identity, "reason": reason})
+            env_summaries.append(entry)
+            continue
+
+        try:
+            env_flags = fetch_environment_flags(
+                environment_key=api_key,
+                timeout=timeout,
+                executable=executable,
+            )
+            indexed = _index_by_key(
+                env_flags,
+                key_field="feature",
+                record_label=f"environment {identity['name']!r} flag",
+            )
+        except InventoryError as exc:
+            safe_err = _redact_secrets_in_text(str(exc), [api_key])
+            entry["error"] = safe_err
+            missing_environments.append({**identity, "reason": safe_err})
+        else:
+            flags_map = {
+                name: {k: v for k, v in flag_rec.items() if k != "feature"}
+                for name, flag_rec in sorted(indexed.items())
+            }
+            _assert_no_secrets(flags_map, f"environment_coverage.{identity['name']}.flags")
+            entry["inspected"] = True
+            entry["flag_count"] = len(flags_map)
+            entry["flags"] = flags_map
+
+        env_summaries.append(entry)
+
+    complete = bool(env_summaries) and not missing_environments
+    coverage: dict[str, Any] = {
+        "project_id": project_id,
+        "complete": complete,
+        "total_environments": len(env_summaries),
+        "inspected_environments": sum(1 for item in env_summaries if item["inspected"]),
+        "missing_environments": missing_environments,
+        "environments": env_summaries,
+        "commands": [
+            "flagsmith environment list --json",
+            "flagsmith flag list --json -e <REDACTED>",
+        ],
+    }
+    if not env_summaries:
+        coverage["reason"] = "no_project_environments_found"
+
+    _assert_no_secrets(coverage, "environment_coverage")
+    return coverage
 
 
 def _index_by_key(
@@ -576,6 +834,8 @@ def normalize_inventory(
     environment_flags: Sequence[Mapping[str, Any]],
     *,
     target: Mapping[str, Any] | None = None,
+    environment_coverage: Mapping[str, Any] | None = None,
+    warnings: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     """Join project features and environment flags into the provisional inventory format.
 
@@ -586,6 +846,8 @@ def normalize_inventory(
     - Preserves unmatched records and unknown fields without inferring removal or
       archival eligibility.
     - When ``target`` is supplied, attaches verified non-secret target identity.
+    - When ``environment_coverage`` is supplied, attaches project-wide environment
+      coverage records without credentials.
     """
     project_by_name = _index_by_key(
         features,
@@ -645,6 +907,16 @@ def normalize_inventory(
             "flagsmith organisation list --json",
             "flagsmith environment list --json",
         ]
+    if environment_coverage is not None:
+        coverage_copy = copy.deepcopy(dict(environment_coverage))
+        _assert_no_secrets(coverage_copy, "environment_coverage")
+        inventory["environment_coverage"] = coverage_copy
+        inventory["source"]["coverage_commands"] = [
+            "flagsmith environment list --json",
+            "flagsmith flag list --json -e <REDACTED>",
+        ]
+    if warnings is not None:
+        inventory["warnings"] = [str(item) for item in warnings]
 
     _assert_no_secrets(inventory, "inventory")
     return inventory
@@ -655,14 +927,32 @@ def collect_inventory(
     timeout: float = DEFAULT_TIMEOUT_SECONDS,
     executable: str = DEFAULT_EXECUTABLE,
 ) -> dict[str, Any]:
-    """Collect target identity and normalize Flagsmith feature/flag inventory."""
-    target = fetch_target_identity(timeout=timeout, executable=executable)
+    """Collect target identity, project-wide environment coverage, and normalized inventory."""
+    target_warnings: list[str] = []
+    target, env_records = _fetch_target_context(
+        timeout=timeout,
+        executable=executable,
+        warnings_out=target_warnings,
+    )
     features = fetch_features(timeout=timeout, executable=executable)
     environment_flags = fetch_environment_flags(
         timeout=timeout,
         executable=executable,
     )
-    return normalize_inventory(features, environment_flags, target=target)
+    environment_coverage = fetch_project_environment_coverage(
+        target["project"]["id"],
+        env_records=env_records,
+        pre_fetched_flags_by_env_id={target["environment"]["id"]: environment_flags},
+        timeout=timeout,
+        executable=executable,
+    )
+    return normalize_inventory(
+        features,
+        environment_flags,
+        target=target,
+        environment_coverage=environment_coverage,
+        warnings=target_warnings,
+    )
 
 
 def save_inventory(
@@ -724,6 +1014,12 @@ def _format_summary(
     if matched:
         names = ", ".join(item["name"] for item in matched)
         lines.append(f"  Features: {names}")
+
+    warnings = inventory.get("warnings", [])
+    if warnings:
+        lines.append(f"  Warnings: {len(warnings)}")
+        for warning in warnings:
+            lines.append(f"    - {warning}")
 
     if saved_path is not None:
         lines.append(f"  Saved inventory to: {saved_path}")

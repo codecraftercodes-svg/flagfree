@@ -19,28 +19,34 @@ Engineering teams adopt feature flags for progressive rollouts and experiments, 
 
 FlagFree pairs conservative static/AST analysis with deterministic SHA-256 plan digests, explicit human approvals, GitHub pull requests, post-merge Flagsmith archival, and tamper-evident JSONL audit logging:
 
-- **Read-only discovery & classification** (`inventory.py`, `scan.py`, `classify.py`)
+- **Read-only discovery & project-wide coverage** (`inventory.py`, `scan.py`, `classify.py`)
 - **Two distinct deterministic plans**:
-  - Canonical **archival plan** (`schema_version: "1.1"`, `plan.py` + `guard.py`, `code_edits: []`)
+  - Canonical **archival plan** (`schema_version: "1.1"`, `plan.py` + `guard.py`, `code_edits: []`, `scope: "project_wide"`)
   - Canonical **AST code-transformation plan** (`plan_type: "code_transformation"`, `transform.py` using `recast@0.24.3` + `@babel/parser@8.1.3`)
-- **Approval-gated atomic code application & independent verification** (`apply.py`, `verify.py`)
-- **Safe GitHub branch, selective commit, and PR automation** (`github.py`)
-- **Post-merge Flagsmith archival & verification** (`archive.py`)
+- **Branch-first approval-gated application & independent verification** (`apply.py`, `verify.py`)
+- **Safe GitHub selective commit, PR, and merge-state inspection** (`github.py`)
+- **Post-merge project-wide Flagsmith archival & verification** (`archive.py`)
 - **Append-only SHA-256 hash-chained audit trail with external checkpoints** (`audit.py`)
-- **Integrated orchestrator** (`flagfree.py`) and **Antigravity Skill** (`.agents/skills/flagfree/SKILL.md`)
+- **Portable orchestrator** (`.agents/skills/flagfree/scripts/flagfree.py` + root `flagfree.py`), **installer** (`install.ps1` / `.agents/skills/flagfree/scripts/install.py`), and **Antigravity Skill** (`.agents/skills/flagfree/SKILL.md`)
 
 ## 4. Architecture
 
 ```text
 FlagFree/
-├── flagfree.py                                # Integrated 14-stage workflow orchestrator
+├── flagfree.py                                # Root delegating wrapper to portable orchestrator
+├── install.ps1                                # PowerShell skill installer/updater/uninstaller
 ├── .agents/skills/flagfree/
 │   ├── SKILL.md                               # Antigravity agent skill definition
+│   ├── assets/contracts/
+│   │   ├── plan-schema.md                     # Bundled v1.1 plan contract copy
+│   │   └── sample-plan.json                   # Bundled v1.1 example plan copy
 │   ├── references/
 │   │   ├── safety-rules.md                    # Core invariants & fail-closed rules
 │   │   ├── workflow.md                        # Step-by-step lifecycle guide
 │   │   └── ast-transformation.md              # AST parser evaluation & supported syntax
 │   └── scripts/
+│       ├── flagfree.py                        # Portable 14-stage workflow orchestrator
+│       ├── install.py                         # Cross-platform target-repo installer
 │       ├── inventory.py                       # Read-only Flagsmith CLI v2.0.0 collector
 │       ├── scan.py                            # Conservative JS/TS source scanner
 │       ├── classify.py                        # Evidence-based KEEP/REMOVE/REVIEW/UNKNOWN engine
@@ -48,12 +54,12 @@ FlagFree/
 │       ├── guard.py                           # Plan validator, digest verifier, secret guard
 │       ├── transform.py                       # Read-only AST transformation planner
 │       ├── ast_transform.mjs                  # Pinned recast + @babel/parser Node helper
-│       ├── apply.py                           # Approval-gated atomic applier (dry-run + rollback)
+│       ├── apply.py                           # Branch-first approval-gated atomic applier
 │       ├── verify.py                          # Independent post-apply verifier (PASS/FAIL/REVIEW)
 │       ├── github.py                          # Branch, selective staging, PR & merge-state check
-│       ├── archive.py                         # 13-gate post-merge Flagsmith archiver & verifier
+│       ├── archive.py                         # Post-merge project-wide Flagsmith archiver & verifier
 │       ├── audit.py                           # Append-only SHA-256 hash-chained JSONL audit log
-│       ├── package.json & package-lock.json   # Pinned Node dependencies
+│       └── package.json & package-lock.json   # Pinned Node dependencies
 ├── contracts/
 │   ├── plan-schema.md                         # Canonical v1.1 archival contract specification
 │   └── sample-plan.json                       # Valid v1.1 example plan
@@ -66,6 +72,9 @@ FlagFree/
 ├── docs/
 │   └── token-measurement.md                   # Token & execution measurement methodology
 └── tests/                                     # Unit & integration test suite (unittest)
+    ├── test_apply.py, test_archive.py, test_ast_transform.py, test_audit.py, ...
+    ├── test_classify.py, test_flagfree.py, test_guard.py, test_install.py, ...
+    └── test_inventory.py, test_inventory_identity.py, test_plan.py, test_scan.py, ...
 ```
 
 ## 5. End-to-End Workflow
@@ -117,16 +126,50 @@ Pop-Location
 2. Authenticate GitHub CLI (`gh auth login`) and verify with `gh auth status`.
 3. Never place API keys, environment SDK keys, or access tokens in plans or audit logs (`guard.py`, `inventory.py`, and `audit.py` reject or redact secrets).
 
-## 9. Agent Skill Installation / Discovery
+## 9. Installing FlagFree Into a Separate Application Repository
 
-FlagFree includes a workspace-level Antigravity skill at [`.agents/skills/flagfree/SKILL.md`](.agents/skills/flagfree/SKILL.md). Antigravity automatically discovers skills under `.agents/skills/*/SKILL.md` by walking upward from the working directory to the repository root and loads the skill progressively based on its YAML frontmatter (`name: flagfree`).
+Tested with **Google Antigravity IDE / CLI** (skill discovery via `.agents/skills/*/SKILL.md`). Other coding agents/IDEs may not automatically discover `.agents/skills/` and have not been verified.
 
-## 10. Approval & Safety Model
+### Install from FlagFree root
+
+**Windows (PowerShell):**
+
+```powershell
+.\install.ps1 -Target "C:\path\to\your-app"
+```
+
+**Cross-platform (Python):**
+
+```bash
+python .agents/skills/flagfree/scripts/install.py install --target /path/to/your-app
+```
+
+This copies the self-contained skill (`SKILL.md`, `references/`, `assets/contracts/`, `scripts/`), runs `npm ci` inside `<target>/.agents/skills/flagfree/scripts`, and appends runtime/secret exclusions to `<target>/.gitignore`. Local credentials (`flagsmith.json`), `node_modules/`, inventory files, scan reports, and audit logs are **never** copied into the target repository.
+
+### Update or Uninstall
+
+```powershell
+# Update installed skill files and refresh pinned npm dependencies
+.\install.ps1 -Action update -Target "C:\path\to\your-app"
+
+# Remove FlagFree skill from the target repository without touching application source
+.\install.ps1 -Action uninstall -Target "C:\path\to\your-app"
+```
+
+After installing:
+1. Commit `.gitignore` and `.agents/skills/flagfree/` (never `node_modules/`, `flagsmith.json`, or generated state artifacts).
+2. Configure Flagsmith CLI locally in your target repo (`flagsmith login` / `flagsmith init`, keeping `flagsmith.json` untracked).
+3. Open the target repository in **Antigravity**, which discovers `.agents/skills/flagfree/SKILL.md` automatically.
+4. Run via your Antigravity session or directly with `.agents/skills/flagfree/scripts/flagfree.py prepare --root . --flag <FLAG_NAME> --state-dir .flagfree-state`.
+
+## 10. Approval, Project-Wide Archival & Safety Model
 
 - **Three separate human checkpoints**:
-  1. Source transformation approval (`apply.py --approval <TRANSFORM_DIGEST>`)
+  1. Source transformation approval (`apply.py --approval <TRANSFORM_DIGEST>`) — creates a dedicated non-protected branch (`flagfree/retire-...`) **before** writing any source edits
   2. GitHub PR human review & merge (never auto-merged)
   3. Separate post-merge Flagsmith archival approval (`archive.py --archival-approval <ARCHIVAL_DIGEST> --confirm-separate-archival`)
+- **Project-wide archival impact**: Flagsmith archival (`flagsmith feature update <flag> --archive`) is **project-wide** across **every** environment in the project, not only the active CLI environment. FlagFree inspects all project environments (`flagsmith environment list --json` and `flagsmith flag list --json -e <REDACTED>` in memory) and returns an actionable `REVIEW` refusal if full coverage cannot be established or if any environment still has overrides, `code_references > 0`, or the flag enabled.
+- **Conservative SDK scanning**: Direct literal `flagsmith.hasFeature("...")` calls are tracked statically; aliases (`const f = flagsmith`), destructuring (`const { hasFeature } = flagsmith`), optional chaining (`flagsmith?.hasFeature(...)`), bracket access, unsupported SDK methods, and indirect wrapper calls passing `flagsmith` are marked `DYNAMIC` and trigger `REVIEW`.
 - **Classification alone (`REMOVE`) never authorizes code edits or Flagsmith mutations.**
 - **Reusing transformation approval digest as archival approval is explicitly rejected.**
 - **Every plan binds to `base_commit`, non-secret `target` IDs, `feature_id`, and canonical SHA-256 digests.**

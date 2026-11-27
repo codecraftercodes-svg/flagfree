@@ -91,6 +91,50 @@ function auditAstSafety(ast, targetFlagName) {
   }
 
   recast.visit(ast, {
+    visitVariableDeclarator(pathObj) {
+      const node = pathObj.node;
+      if (isIdentifier(node.init, "flagsmith")) {
+        const isDestructured = node.id && node.id.type === "ObjectPattern";
+        setRefusal(
+          isDestructured ? "sdk_destructuring_unsupported" : "sdk_alias_unsupported",
+          isDestructured
+            ? "Refusing transformation: destructuring properties from flagsmith is unsupported."
+            : "Refusing transformation: aliasing flagsmith client to another variable is unsupported.",
+          node
+        );
+        return false;
+      }
+      if (
+        node.init &&
+        node.init.type === "MemberExpression" &&
+        isIdentifier(node.init.object, "flagsmith")
+      ) {
+        setRefusal(
+          "sdk_alias_unsupported",
+          "Refusing transformation: aliasing a flagsmith SDK property/method is unsupported.",
+          node
+        );
+        return false;
+      }
+      this.traverse(pathObj);
+    },
+
+    visitAssignmentExpression(pathObj) {
+      const node = pathObj.node;
+      if (isIdentifier(node.right, "flagsmith")) {
+        const isDestructured = node.left && node.left.type === "ObjectPattern";
+        setRefusal(
+          isDestructured ? "sdk_destructuring_unsupported" : "sdk_alias_unsupported",
+          isDestructured
+            ? "Refusing transformation: destructuring properties from flagsmith is unsupported."
+            : "Refusing transformation: assigning flagsmith client to another variable is unsupported.",
+          node
+        );
+        return false;
+      }
+      this.traverse(pathObj);
+    },
+
     visitOptionalMemberExpression(pathObj) {
       const node = pathObj.node;
       if (isIdentifier(node.object, "flagsmith")) {
@@ -125,8 +169,16 @@ function auditAstSafety(ast, targetFlagName) {
       }
 
       if (isIdentifier(node.object, "flagsmith")) {
+        if (node.computed) {
+          setRefusal(
+            "computed_flagsmith_access",
+            "Refusing transformation: computed member access on flagsmith is unsupported.",
+            node
+          );
+          return false;
+        }
         const propName =
-          !node.computed && node.property && node.property.type === "Identifier"
+          node.property && node.property.type === "Identifier"
             ? node.property.name
             : null;
 
@@ -142,21 +194,23 @@ function auditAstSafety(ast, targetFlagName) {
             return false;
           }
         } else {
-          // Other Flagsmith SDK methods (e.g. getValue, getAllFlags) targeting same flag or unknown usage
-          if (
-            parent &&
-            parent.type === "CallExpression" &&
-            parent.callee === node &&
-            parent.arguments.length >= 1 &&
-            parent.arguments[0].type === "StringLiteral" &&
-            parent.arguments[0].value === targetFlagName
-          ) {
-            setRefusal(
-              "unsupported_flagsmith_method",
-              `Refusing transformation: unsupported Flagsmith method 'flagsmith.${propName || "<computed>"}' for flag '${targetFlagName}'.`,
-              parent
-            );
-            return false;
+          // Other Flagsmith SDK methods (e.g. getValue, getAllFlags) unless statically targeting another flag
+          if (parent && parent.type === "CallExpression" && parent.callee === node) {
+            const firstArg = parent.arguments[0];
+            const isOtherStaticFlag =
+              parent.arguments.length >= 1 &&
+              firstArg &&
+              firstArg.type === "StringLiteral" &&
+              firstArg.value &&
+              firstArg.value !== targetFlagName;
+            if (!isOtherStaticFlag) {
+              setRefusal(
+                "unsupported_flagsmith_method",
+                `Refusing transformation: unsupported Flagsmith method 'flagsmith.${propName || "<computed>"}'.`,
+                parent
+              );
+              return false;
+            }
           }
         }
       }
@@ -167,6 +221,14 @@ function auditAstSafety(ast, targetFlagName) {
     visitCallExpression(pathObj) {
       const node = pathObj.node;
       if (!isSimpleFlagsmithHasFeatureMember(node.callee)) {
+        if ((node.arguments || []).some((arg) => isIdentifier(arg, "flagsmith"))) {
+          setRefusal(
+            "indirect_flagsmith_wrapper_call",
+            "Refusing transformation: indirect wrapper call passing flagsmith client is unsupported.",
+            node
+          );
+          return false;
+        }
         this.traverse(pathObj);
         return;
       }
@@ -356,6 +418,141 @@ function isLexicalDeclaration(stmt) {
     return true;
   }
   return stmt.type === "FunctionDeclaration" || stmt.type === "ClassDeclaration";
+}
+
+function statementAlwaysTerminates(stmt, innerLabels = new Set()) {
+  if (!stmt || typeof stmt !== "object") {
+    return false;
+  }
+  switch (stmt.type) {
+    case "ReturnStatement":
+    case "ThrowStatement":
+    case "ContinueStatement":
+      return true;
+    case "BreakStatement":
+      return !stmt.label || !innerLabels.has(stmt.label.name);
+    case "BlockStatement": {
+      for (const inner of stmt.body || []) {
+        if (statementAlwaysTerminates(inner, innerLabels)) {
+          return true;
+        }
+      }
+      return false;
+    }
+    case "IfStatement": {
+      return Boolean(
+        stmt.consequent &&
+          stmt.alternate &&
+          statementAlwaysTerminates(stmt.consequent, innerLabels) &&
+          statementAlwaysTerminates(stmt.alternate, innerLabels)
+      );
+    }
+    case "TryStatement": {
+      if (stmt.finalizer && statementAlwaysTerminates(stmt.finalizer, innerLabels)) {
+        return true;
+      }
+      if (!stmt.block || !statementAlwaysTerminates(stmt.block, innerLabels)) {
+        return false;
+      }
+      if (!stmt.handler) {
+        return true;
+      }
+      return statementAlwaysTerminates(stmt.handler.body, innerLabels);
+    }
+    case "LabeledStatement": {
+      const nextLabels = new Set(innerLabels);
+      if (stmt.label && stmt.label.name) {
+        nextLabels.add(stmt.label.name);
+      }
+      return statementAlwaysTerminates(stmt.body, nextLabels);
+    }
+    default:
+      return false;
+  }
+}
+
+function isFunctionScopeBoundary(node) {
+  return Boolean(
+    node &&
+      (node.type === "FunctionDeclaration" ||
+        node.type === "FunctionExpression" ||
+        node.type === "ArrowFunctionExpression" ||
+        node.type === "ObjectMethod" ||
+        node.type === "ClassMethod" ||
+        node.type === "ClassPrivateMethod")
+  );
+}
+
+function walkSameFunctionScope(node, visitor, isRoot = true) {
+  if (!node || typeof node !== "object") {
+    return;
+  }
+  if (!isRoot && isFunctionScopeBoundary(node)) {
+    return;
+  }
+  if (visitor(node) === false) {
+    return;
+  }
+  for (const key of Object.keys(node)) {
+    if (key === "loc" || key === "comments" || key === "tokens" || key === "extra") {
+      continue;
+    }
+    const child = node[key];
+    if (Array.isArray(child)) {
+      for (const item of child) {
+        if (item && typeof item.type === "string") {
+          walkSameFunctionScope(item, visitor, false);
+        }
+      }
+    } else if (child && typeof child.type === "string") {
+      walkSameFunctionScope(child, visitor, false);
+    }
+  }
+}
+
+function collectReferencedIdentifiers(statements) {
+  const refs = new Set();
+  for (const stmt of statements) {
+    recast.visit(stmt, {
+      visitIdentifier(pathObj) {
+        refs.add(pathObj.node.name);
+        this.traverse(pathObj);
+      },
+    });
+  }
+  return refs;
+}
+
+function hasHoistedOrPriorReferencedBinding(stmt, priorReferencedNames) {
+  let unsafeToDrop = false;
+  walkSameFunctionScope(stmt, (node) => {
+    if (unsafeToDrop) {
+      return false;
+    }
+    if (node.type === "FunctionDeclaration") {
+      unsafeToDrop = true;
+      return false;
+    }
+    if (node.type === "VariableDeclaration" && node.kind === "var") {
+      unsafeToDrop = true;
+      return false;
+    }
+    if (
+      (node.type === "VariableDeclaration" &&
+        (node.kind === "let" || node.kind === "const")) ||
+      node.type === "ClassDeclaration"
+    ) {
+      const names = collectDeclaredNames([node]);
+      for (const name of names) {
+        if (priorReferencedNames.has(name)) {
+          unsafeToDrop = true;
+          return false;
+        }
+      }
+    }
+    return true;
+  });
+  return unsafeToDrop;
 }
 
 function isFalsyJsxSentinel(node) {
@@ -628,6 +825,34 @@ function applySinglePass(ast, targetFlagName, flagValue, lineTerminator) {
       const idx = parentNode.body.indexOf(node);
       parentNode.body.splice(idx, 1, ...replacementStmts);
 
+      // Remove provably unreachable trailing statements when the selected branch
+      // unconditionally terminates (return/throw/break/continue), while preserving
+      // any hoisted function/var declarations or prior-referenced lexical bindings.
+      let termIdx = -1;
+      for (let offset = 0; offset < replacementStmts.length; offset += 1) {
+        if (statementAlwaysTerminates(parentNode.body[idx + offset])) {
+          termIdx = idx + offset;
+          break;
+        }
+      }
+      if (termIdx !== -1 && termIdx + 1 < parentNode.body.length) {
+        const priorReferencedNames = collectReferencedIdentifiers(
+          parentNode.body.slice(0, termIdx + 1)
+        );
+        const keptTrailing = [];
+        for (let j = termIdx + 1; j < parentNode.body.length; j += 1) {
+          const trailingStmt = parentNode.body[j];
+          if (hasHoistedOrPriorReferencedBinding(trailingStmt, priorReferencedNames)) {
+            keptTrailing.push(trailingStmt);
+          }
+        }
+        parentNode.body.splice(
+          termIdx + 1,
+          parentNode.body.length - (termIdx + 1),
+          ...keptTrailing
+        );
+      }
+
       transformations.push({
         line: loc.line,
         column: loc.column,
@@ -646,38 +871,101 @@ function applySinglePass(ast, targetFlagName, flagValue, lineTerminator) {
 
 function main() {
   let rawInput = "";
+  let settled = false;
+  const parsedTimeoutMs = Number.parseInt(process.env.FLAGFREE_AST_TIMEOUT_MS || "30000", 10);
+  const watchdogMs = Number.isFinite(parsedTimeoutMs) && parsedTimeoutMs > 0 ? parsedTimeoutMs : 30000;
+  const watchdog = setTimeout(() => {
+    if (settled) {
+      return;
+    }
+    settled = true;
+    process.stderr.write(
+      `ast_transform.mjs timed out waiting for stdin/AST completion after ${watchdogMs}ms.\n`
+    );
+    process.exit(124);
+  }, watchdogMs);
+  if (typeof watchdog.unref === "function") {
+    watchdog.unref();
+  }
+
+  function finishWithJson(obj) {
+    if (settled) {
+      return;
+    }
+    settled = true;
+    clearTimeout(watchdog);
+    process.stdout.write(JSON.stringify(obj));
+  }
+
   process.stdin.setEncoding("utf8");
+  process.stdin.on("error", (err) => {
+    finishWithJson({
+      ok: false,
+      refusal_reason: "stdin_read_error",
+      message: `Failed reading AST helper stdin: ${err.message}`,
+      line: 1,
+      column: 1,
+    });
+  });
   process.stdin.on("data", (chunk) => {
     rawInput += chunk;
   });
   process.stdin.on("end", () => {
+    if (!rawInput.trim()) {
+      finishWithJson({
+        ok: false,
+        refusal_reason: "empty_input",
+        message: "Empty JSON input received on stdin.",
+        line: 1,
+        column: 1,
+      });
+      return;
+    }
+
     let payload;
     try {
       payload = JSON.parse(rawInput);
     } catch (err) {
-      process.stdout.write(
-        JSON.stringify({
-          ok: false,
-          refusal_reason: "invalid_input_json",
-          message: `Invalid JSON input: ${err.message}`,
-          line: 1,
-          column: 1,
-        })
-      );
+      finishWithJson({
+        ok: false,
+        refusal_reason: "invalid_input_json",
+        message: `Invalid JSON input: ${err.message}`,
+        line: 1,
+        column: 1,
+      });
+      return;
+    }
+
+    if (!payload || typeof payload !== "object") {
+      finishWithJson({
+        ok: false,
+        refusal_reason: "invalid_payload",
+        message: "Input payload must be a JSON object.",
+        line: 1,
+        column: 1,
+      });
       return;
     }
 
     const { filePath, source, flagName, flagValue } = payload;
+    if (typeof source !== "string" || typeof flagName !== "string" || !flagName.trim()) {
+      finishWithJson({
+        ok: false,
+        refusal_reason: "invalid_input_fields",
+        message: "filePath/source strings and non-empty flagName are required.",
+        line: 1,
+        column: 1,
+      });
+      return;
+    }
     if (typeof flagValue !== "boolean") {
-      process.stdout.write(
-        JSON.stringify({
-          ok: false,
-          refusal_reason: "invalid_flag_value",
-          message: "flagValue must be an explicit boolean.",
-          line: 1,
-          column: 1,
-        })
-      );
+      finishWithJson({
+        ok: false,
+        refusal_reason: "invalid_flag_value",
+        message: "flagValue must be an explicit boolean.",
+        line: 1,
+        column: 1,
+      });
       return;
     }
 
@@ -686,21 +974,19 @@ function main() {
       ast = parseSource(source, filePath);
     } catch (err) {
       const loc = err && err.loc ? err.loc : { line: 1, column: 0 };
-      process.stdout.write(
-        JSON.stringify({
-          ok: false,
-          refusal_reason: "parse_error",
-          message: `AST parse failed for ${filePath}: ${err.message}`,
-          line: loc.line || 1,
-          column: (loc.column || 0) + 1,
-        })
-      );
+      finishWithJson({
+        ok: false,
+        refusal_reason: "parse_error",
+        message: `AST parse failed for ${filePath}: ${err.message}`,
+        line: loc.line || 1,
+        column: (loc.column || 0) + 1,
+      });
       return;
     }
 
     const auditFailure = auditAstSafety(ast, flagName);
     if (auditFailure) {
-      process.stdout.write(JSON.stringify(auditFailure));
+      finishWithJson(auditFailure);
       return;
     }
 
@@ -714,7 +1000,7 @@ function main() {
         lineTerminator
       );
       if (refusal) {
-        process.stdout.write(JSON.stringify(refusal));
+        finishWithJson(refusal);
         return;
       }
       if (transformations.length === 0) {
@@ -728,20 +1014,19 @@ function main() {
         ? recast.print(ast, { lineTerminator }).code
         : source;
 
-    process.stdout.write(
-      JSON.stringify({
-        ok: true,
-        transformed: allTransformations.length > 0,
-        source: outputCode,
-        parser: {
-          name: "recast+@babel/parser",
-          recast_version: recastPkg.version,
-          babel_parser_version: babelParserPkg.version,
-        },
-        transformations: allTransformations,
-      })
-    );
+    finishWithJson({
+      ok: true,
+      transformed: allTransformations.length > 0,
+      source: outputCode,
+      parser: {
+        name: "recast+@babel/parser",
+        recast_version: recastPkg.version,
+        babel_parser_version: babelParserPkg.version,
+      },
+      transformations: allTransformations,
+    });
   });
+  process.stdin.resume();
 }
 
 main();

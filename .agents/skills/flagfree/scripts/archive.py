@@ -402,6 +402,107 @@ def archive_feature_after_merge(
             f"Feature {flag_name!r} has materially changed since planning; re-inventory and re-plan required."
         )
 
+    # Project-wide environment coverage inspection (archival affects ALL project environments)
+    try:
+        coverage = inventory_mod.fetch_project_environment_coverage(
+            live_target["project"]["id"],
+            timeout=timeout,
+            executable=executable,
+        )
+    except inventory_mod.InventoryError as exc:
+        coverage = {
+            "project_id": live_target["project"]["id"],
+            "complete": False,
+            "total_environments": 0,
+            "inspected_environments": 0,
+            "missing_environments": [{"name": "project_environments", "reason": str(exc)}],
+            "environments": [],
+        }
+
+    coverage_issues: list[str] = []
+    if not coverage.get("complete"):
+        missing_names = [
+            str(m.get("name") or m.get("id") or "unknown")
+            for m in coverage.get("missing_environments", [])
+        ]
+        coverage_issues.append(
+            "Incomplete project-wide environment coverage (cannot verify all environments before project-wide archival): "
+            + (", ".join(missing_names) if missing_names else "no inspected environments")
+        )
+    for env_item in coverage.get("environments", []):
+        if not env_item.get("inspected"):
+            continue
+        env_label = f"{env_item.get('name')} (id={env_item.get('id')})"
+        flag_state = env_item.get("flags", {}).get(flag_name)
+        if not isinstance(flag_state, Mapping):
+            coverage_issues.append(
+                f"Flag {flag_name!r} is missing from inspected environment {env_label}."
+            )
+            continue
+        if flag_state.get("enabled") is True:
+            coverage_issues.append(
+                f"Flag {flag_name!r} is still enabled in environment {env_label}; project-wide archival refused."
+            )
+        if (flag_state.get("segment_overrides") or 0) > 0 or (
+            flag_state.get("identity_overrides") or 0
+        ) > 0:
+            coverage_issues.append(
+                f"Flag {flag_name!r} has active overrides in environment {env_label}."
+            )
+        if (flag_state.get("code_references") or 0) > 0:
+            coverage_issues.append(
+                f"Flagsmith reports code_references={flag_state.get('code_references')} in environment {env_label}."
+            )
+
+    if coverage_issues:
+        review_reason = "; ".join(coverage_issues)
+        review_summary = {
+            "complete": bool(coverage.get("complete")),
+            "total_environments": coverage.get("total_environments", 0),
+            "inspected_environments": coverage.get("inspected_environments", 0),
+            "missing_environments": coverage.get("missing_environments", []),
+        }
+        audit_event = audit.append_audit_event(
+            audit_log_path,
+            event_type="FLAGSMITH_ARCHIVAL_REVIEW_REQUIRED",
+            result="REVIEW",
+            pre_archive_verification="REVIEW",
+            post_archive_verification="NOT_EXECUTED",
+            failure_reason=review_reason,
+            details={
+                "scope": "project_wide",
+                "environment_coverage": review_summary,
+                "issues": coverage_issues,
+            },
+            **audit_kwargs,
+        )
+        return {
+            "status": "REVIEW",
+            "flag_name": flag_name,
+            "feature_id": feature_id,
+            "scope": "project_wide",
+            "project_wide_impact_notice": action_entry.get("project_wide_impact_notice")
+            or (
+                f"Archival of {flag_name!r} is project-wide across all environments in "
+                f"project '{live_target['project']['name']}' (id={live_target['project']['id']})."
+            ),
+            "pre_archive_verification": "REVIEW",
+            "reason": review_reason,
+            "action_required": (
+                "Ensure every environment in the target project is accessible, has "
+                f"flag {flag_name!r} disabled with 0 overrides and 0 code_references, "
+                "and re-verify before attempting project-wide archival."
+            ),
+            "environment_coverage": review_summary,
+            "post_archive_verification": {
+                "outcome": "REVIEW",
+                "reason": review_reason,
+                "archived_executed": False,
+            },
+            "audit_event_hash": audit_event["event_hash"],
+            "audit_sequence": audit_event["sequence"],
+        }
+
     # 8 & 9. Re-scan repository: zero static references and zero unresolved dynamic references
     try:
         scan_result = scan.scan_directory(repo_root)
@@ -500,8 +601,20 @@ def archive_feature_after_merge(
         "status": "ARCHIVED" if post_verify["outcome"] == "PASS" else post_verify["outcome"],
         "flag_name": flag_name,
         "feature_id": feature_id,
+        "scope": "project_wide",
+        "project_wide_impact_notice": action_entry.get("project_wide_impact_notice")
+        or (
+            f"Archived feature {flag_name!r} across all environments in project "
+            f"'{target['project']['name']}' (id={target['project']['id']})."
+        ),
         "command": exec_res["command"],
         "pre_archive_verification": "PASS",
+        "environment_coverage": {
+            "complete": bool(coverage.get("complete")),
+            "total_environments": coverage.get("total_environments", 0),
+            "inspected_environments": coverage.get("inspected_environments", 0),
+            "missing_environments": coverage.get("missing_environments", []),
+        },
         "post_archive_verification": post_verify,
         "pr": {
             "number": pr_status.get("number"),

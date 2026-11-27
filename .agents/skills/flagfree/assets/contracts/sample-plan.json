@@ -1,0 +1,147 @@
+{
+  "schema_version": "1.1",
+  "base_commit": "5404fc8173c6cbaf2b7f42d8c1a13dc3e48ed183",
+  "target": {
+    "provider": "flagsmith",
+    "organisation": {
+      "id": 42135,
+      "uuid": "57d9e13e-93a5-44f8-9ee0-a15defe99fa1",
+      "name": "Toggle Wars"
+    },
+    "project": {
+      "id": 56426,
+      "uuid": "52d9e424-9f56-4374-9ae6-9e0e61c9ab8e",
+      "name": "Toggle Wars"
+    },
+    "environment": {
+      "id": 120700,
+      "uuid": "c9f1d21e-6e42-48e7-bd30-6a9a0ba9ea02",
+      "name": "Development"
+    }
+  },
+  "flags": [
+    {
+      "flag_name": "legacy_promo_banner",
+      "feature_id": 305008,
+      "classification": "REMOVE",
+      "retirement_intent": true,
+      "reasons": [
+        "Explicit developer retirement intent provided and all v1 safety checks passed (0 static references, 0 unresolved dynamic references, code_references=0, segment_overrides=0, identity_overrides=0)."
+      ],
+      "evidence": [
+        {
+          "type": "flagsmith_state",
+          "feature_id": 305008,
+          "project_feature_present": true,
+          "environment_flag_present": true,
+          "project_feature_enabled": false,
+          "environment_flag_enabled": false,
+          "code_references": 0,
+          "segment_overrides": 0,
+          "identity_overrides": 0,
+          "lifecycle_stage": "stale"
+        }
+      ]
+    },
+    {
+      "flag_name": "show_demo_button",
+      "feature_id": 305007,
+      "classification": "KEEP",
+      "retirement_intent": false,
+      "reasons": [
+        "Found 1 static source reference(s) for 'show_demo_button'."
+      ],
+      "evidence": [
+        {
+          "type": "static_source_reference",
+          "file": "src/checkout.js",
+          "line": 18,
+          "column": 7,
+          "method": "flagsmith.hasFeature",
+          "snippet": "if (flagsmith.hasFeature(\"show_demo_button\")) {"
+        },
+        {
+          "type": "flagsmith_state",
+          "feature_id": 305007,
+          "project_feature_present": true,
+          "environment_flag_present": true,
+          "project_feature_enabled": false,
+          "environment_flag_enabled": true,
+          "code_references": 0,
+          "segment_overrides": 0,
+          "identity_overrides": 0,
+          "lifecycle_stage": "new"
+        }
+      ]
+    }
+  ],
+  "actions": [
+    {
+      "flag_name": "legacy_promo_banner",
+      "feature_id": 305008,
+      "action_type": "archive_flagsmith_feature",
+      "cli_command_template": "flagsmith feature update legacy_promo_banner --archive",
+      "scope": "project_wide",
+      "affects_all_environments": true,
+      "project_wide_impact_notice": "Archival is a Flagsmith project-level operation and affects EVERY environment in project 'Toggle Wars' (id=56426), not only active environment 'Development' (id=120700).",
+      "reversible": true,
+      "target_classification": "REMOVE",
+      "target": {
+        "provider": "flagsmith",
+        "organisation": {
+          "id": 42135,
+          "uuid": "57d9e13e-93a5-44f8-9ee0-a15defe99fa1",
+          "name": "Toggle Wars"
+        },
+        "project": {
+          "id": 56426,
+          "uuid": "52d9e424-9f56-4374-9ae6-9e0e61c9ab8e",
+          "name": "Toggle Wars"
+        },
+        "environment": {
+          "id": 120700,
+          "uuid": "c9f1d21e-6e42-48e7-bd30-6a9a0ba9ea02",
+          "name": "Development"
+        }
+      },
+      "evidence": [
+        {
+          "type": "flagsmith_state",
+          "feature_id": 305008,
+          "project_feature_present": true,
+          "environment_flag_present": true,
+          "project_feature_enabled": false,
+          "environment_flag_enabled": false,
+          "code_references": 0,
+          "segment_overrides": 0,
+          "identity_overrides": 0,
+          "lifecycle_stage": "stale"
+        }
+      ],
+      "approval_state": {
+        "plan_approval": "REQUIRED_BEFORE_EXECUTION",
+        "archival_approval": "REQUIRED_SEPARATELY_POST_MERGE",
+        "distinct_from_plan_approval": true
+      },
+      "prerequisites": {
+        "require_pr_merged": true,
+        "pr_status": "NOT_YET_MERGED"
+      },
+      "code_edits": [],
+      "description": "Archive Flagsmith project feature 'legacy_promo_banner' (id=305008) in project 'Toggle Wars' (id=56426) after PR merge and separate post-merge archival approval."
+    }
+  ],
+  "summary": {
+    "total_flags": 2,
+    "remove_candidates": 1,
+    "planned_actions": 1,
+    "counts_by_classification": {
+      "REMOVE": 1,
+      "KEEP": 1,
+      "REVIEW": 0,
+      "UNKNOWN": 0
+    },
+    "status": "READY_FOR_APPROVAL",
+    "explanation": "Planned 1 explicit Flagsmith archival action(s) for verified REMOVE candidate(s): legacy_promo_banner. Excluded non-REMOVE flags: show_demo_button=KEEP."
+  }
+}

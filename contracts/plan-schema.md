@@ -38,6 +38,9 @@ Each entry in `actions[]` must satisfy all invariants enforced by `guard.py`:
 - `flag_name` (non-empty `str`) and `feature_id` (positive `int`) matching the flag in `flags[]`.
 - `action_type`: `"archive_flagsmith_feature"` only.
 - `cli_command_template`: `"flagsmith feature update <flag_name> --archive"`.
+- `scope`: `"project_wide"` (Flagsmith archival affects the entire project, not a single environment).
+- `affects_all_environments`: `true`.
+- `project_wide_impact_notice`: Explicit human-readable warning stating project-wide impact across all environments.
 - `reversible`: `true`.
 - `target_classification`: `"REMOVE"`.
 - `target`: Matches top-level `plan.target`.

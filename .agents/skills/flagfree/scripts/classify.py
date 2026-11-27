@@ -154,21 +154,148 @@ def _build_flagsmith_evidence(
     }
 
 
+def _evaluate_environment_coverage(
+    flag_name: str,
+    environment_coverage: Mapping[str, Any] | None,
+) -> dict[str, Any] | None:
+    """Summarize and validate project-wide environment coverage for a single flag."""
+    if environment_coverage is None:
+        return None
+    if not isinstance(environment_coverage, Mapping):
+        raise InputValidationError("Inventory 'environment_coverage' must be a JSON object.")
+
+    complete = environment_coverage.get("complete")
+    if not isinstance(complete, bool):
+        raise InputValidationError(
+            "Inventory 'environment_coverage.complete' must be a boolean."
+        )
+    envs = environment_coverage.get("environments")
+    if not isinstance(envs, list):
+        raise InputValidationError(
+            "Inventory 'environment_coverage.environments' must be a list."
+        )
+
+    missing_envs: list[str] = []
+    missing_flag_envs: list[str] = []
+    override_envs: list[str] = []
+    code_ref_envs: list[str] = []
+    enabled_envs: list[str] = []
+    disabled_envs: list[str] = []
+    env_summaries: list[dict[str, Any]] = []
+
+    raw_missing = environment_coverage.get("missing_environments", [])
+    if isinstance(raw_missing, list):
+        for item in raw_missing:
+            if isinstance(item, Mapping):
+                env_label = str(item.get("name") or item.get("id") or "unknown")
+                missing_envs.append(env_label)
+
+    for idx, env_entry in enumerate(envs):
+        if not isinstance(env_entry, Mapping):
+            raise InputValidationError(
+                f"environment_coverage.environments[{idx}] must be a JSON object."
+            )
+        env_name = str(env_entry.get("name") or f"env_{idx}")
+        env_id = env_entry.get("id")
+        inspected = bool(env_entry.get("inspected"))
+        if not inspected:
+            if env_name not in missing_envs:
+                missing_envs.append(env_name)
+            env_summaries.append(
+                {
+                    "id": env_id,
+                    "name": env_name,
+                    "inspected": False,
+                    "present": False,
+                }
+            )
+            continue
+
+        flags_map = env_entry.get("flags")
+        if not isinstance(flags_map, Mapping):
+            raise InputValidationError(
+                f"environment_coverage.environments[{idx}].flags must be a JSON object."
+            )
+
+        flag_rec = flags_map.get(flag_name)
+        if not isinstance(flag_rec, Mapping):
+            missing_flag_envs.append(env_name)
+            env_summaries.append(
+                {
+                    "id": env_id,
+                    "name": env_name,
+                    "inspected": True,
+                    "present": False,
+                }
+            )
+            continue
+
+        code_refs = _validate_non_negative_int(
+            flag_rec.get("code_references"), "code_references", flag_name
+        )
+        seg_ovr = _validate_non_negative_int(
+            flag_rec.get("segment_overrides"), "segment_overrides", flag_name
+        )
+        id_ovr = _validate_non_negative_int(
+            flag_rec.get("identity_overrides"), "identity_overrides", flag_name
+        )
+        enabled = flag_rec.get("enabled")
+
+        if code_refs is not None and code_refs > 0:
+            code_ref_envs.append(env_name)
+        if (seg_ovr is not None and seg_ovr > 0) or (id_ovr is not None and id_ovr > 0):
+            override_envs.append(env_name)
+        if enabled is True:
+            enabled_envs.append(env_name)
+        elif enabled is False:
+            disabled_envs.append(env_name)
+
+        env_summaries.append(
+            {
+                "id": env_id,
+                "name": env_name,
+                "inspected": True,
+                "present": True,
+                "enabled": enabled,
+                "code_references": code_refs,
+                "segment_overrides": seg_ovr,
+                "identity_overrides": id_ovr,
+            }
+        )
+
+    return {
+        "type": "project_environment_coverage",
+        "complete": bool(complete and envs and not missing_envs),
+        "total_environments": len(envs),
+        "inspected_environments": sum(1 for e in env_summaries if e["inspected"]),
+        "missing_environments": missing_envs,
+        "missing_flag_environments": missing_flag_envs,
+        "code_ref_environments": code_ref_envs,
+        "override_environments": override_envs,
+        "enabled_environments": enabled_envs,
+        "disabled_environments": disabled_envs,
+        "environments": env_summaries,
+    }
+
+
 def classify_feature(
     feature: Mapping[str, Any],
     static_references: Sequence[Mapping[str, Any]],
     dynamic_references: Sequence[Mapping[str, Any]],
     retirement_intent: bool = False,
+    *,
+    environment_coverage: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Classify a single normalized Flagsmith feature conservatively.
 
     Priority order:
     1. Static source references exist -> KEEP.
     2. Unresolved dynamic reference could affect the flag -> REVIEW.
-    3. Flagsmith code_references > 0 with no static scanner match -> REVIEW.
-    4. segment_overrides > 0 or identity_overrides > 0 -> REVIEW.
-    5. Explicit retirement intent with all safety preconditions met -> REMOVE.
-    6. Otherwise -> UNKNOWN.
+    3. Incomplete or conflicting project-wide environment coverage -> REVIEW.
+    4. Flagsmith code_references > 0 with no static scanner match -> REVIEW.
+    5. segment_overrides > 0 or identity_overrides > 0 -> REVIEW.
+    6. Explicit retirement intent with all safety preconditions met -> REMOVE.
+    7. Otherwise -> UNKNOWN.
     """
     if not isinstance(feature, Mapping):
         raise InputValidationError(
@@ -239,6 +366,7 @@ def classify_feature(
     flagsmith_evidence = _build_flagsmith_evidence(
         flag_name, project_feature, environment_flag
     )
+    coverage_evidence = _evaluate_environment_coverage(flag_name, environment_coverage)
     code_refs = flagsmith_evidence["code_references"]
     segment_overrides = flagsmith_evidence["segment_overrides"]
     identity_overrides = flagsmith_evidence["identity_overrides"]
@@ -248,7 +376,40 @@ def classify_feature(
         *affecting_dynamic,
         flagsmith_evidence,
     ]
+    if coverage_evidence is not None:
+        evidence.append(coverage_evidence)
     reasons: list[str] = []
+
+    coverage_issues: list[str] = []
+    if coverage_evidence is not None:
+        if not coverage_evidence["complete"]:
+            missing_desc = ", ".join(coverage_evidence["missing_environments"]) or "unknown"
+            coverage_issues.append(
+                "Incomplete project-wide environment coverage; could not inspect "
+                f"environment(s): {missing_desc}."
+            )
+        if coverage_evidence["missing_flag_environments"]:
+            coverage_issues.append(
+                f"Flag {flag_name!r} is missing from inspected environment(s): "
+                f"{', '.join(coverage_evidence['missing_flag_environments'])}."
+            )
+        if coverage_evidence["code_ref_environments"]:
+            coverage_issues.append(
+                f"Flagsmith reports code_references > 0 in environment(s): "
+                f"{', '.join(coverage_evidence['code_ref_environments'])}."
+            )
+        if coverage_evidence["override_environments"]:
+            coverage_issues.append(
+                f"Flagsmith reports active overrides in environment(s): "
+                f"{', '.join(coverage_evidence['override_environments'])}."
+            )
+        if coverage_evidence["enabled_environments"] and (
+            coverage_evidence["disabled_environments"] or retirement_intent
+        ):
+            coverage_issues.append(
+                f"Flag {flag_name!r} remains enabled in environment(s): "
+                f"{', '.join(coverage_evidence['enabled_environments'])} (archival is project-wide)."
+            )
 
     # Rule 1: Static source reference(s) -> KEEP
     if matched_static:
@@ -277,7 +438,12 @@ def classify_feature(
             )
         classification = CLASSIFICATION_REVIEW
 
-    # Rule 3: Flagsmith code_references > 0 with no scanner static reference -> REVIEW
+    # Rule 3: Project-wide environment coverage gaps, overrides, or cross-env conflicts -> REVIEW
+    elif coverage_issues:
+        reasons.extend(coverage_issues)
+        classification = CLASSIFICATION_REVIEW
+
+    # Rule 4: Flagsmith code_references > 0 with no scanner static reference -> REVIEW
     elif code_refs is not None and code_refs > 0:
         reasons.append(
             f"Flagsmith reports code_references={code_refs}, but source scanner found no static references."
@@ -484,6 +650,7 @@ def classify_inventory(
     features = _extract_inventory_features(inventory)
     static_refs, dynamic_refs = _validate_scan_report(scan_report)
     intents = _normalize_retirement_intents(retirement_intents)
+    environment_coverage = inventory.get("environment_coverage")
 
     classifications: list[dict[str, Any]] = []
     summary = {label: 0 for label in VALID_CLASSIFICATIONS}
@@ -495,6 +662,7 @@ def classify_inventory(
             static_references=static_refs,
             dynamic_references=dynamic_refs,
             retirement_intent=(flag_name in intents),
+            environment_coverage=environment_coverage,
         )
         classifications.append(result)
         summary[result["classification"]] += 1
@@ -510,6 +678,18 @@ def classify_inventory(
                 "Inventory 'target' must be a JSON object when provided."
             )
         report["target"] = copy.deepcopy(dict(inventory["target"]))
+    if environment_coverage is not None:
+        report["environment_coverage"] = {
+            "complete": bool(environment_coverage.get("complete")),
+            "total_environments": environment_coverage.get("total_environments", 0),
+            "inspected_environments": environment_coverage.get("inspected_environments", 0),
+            "missing_environments": copy.deepcopy(
+                environment_coverage.get("missing_environments", [])
+            ),
+        }
+    raw_warnings = inventory.get("warnings")
+    if isinstance(raw_warnings, list) and raw_warnings:
+        report["warnings"] = [str(w) for w in raw_warnings]
     return report
 
 
@@ -552,6 +732,8 @@ def _format_summary(report: Mapping[str, Any], *, saved_path: Path | None = None
     for item in report.get("classifications", []):
         reason_text = "; ".join(item.get("reasons", []))
         lines.append(f"  - {item['flag_name']}: {item['classification']} ({reason_text})")
+    for warning in report.get("warnings", []):
+        lines.append(f"  Warning: {warning}")
     if saved_path is not None:
         lines.append(f"  Saved classification report to: {saved_path}")
     return "\n".join(lines)

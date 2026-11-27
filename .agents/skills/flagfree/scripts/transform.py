@@ -31,6 +31,7 @@ import difflib
 import hashlib
 import hmac
 import json
+import math
 import os
 from pathlib import Path, PurePosixPath
 import subprocess
@@ -52,6 +53,7 @@ SUPPORTED_EXTENSIONS: frozenset[str] = frozenset(
 )
 EXCLUDED_DIRS: frozenset[str] = frozenset(
     {
+        ".agents",
         ".git",
         ".venv",
         "venv",
@@ -63,6 +65,7 @@ EXCLUDED_DIRS: frozenset[str] = frozenset(
     }
 )
 DEFAULT_TIMEOUT_SECONDS = 30.0
+TIMEOUT_ENV_VAR = "FLAGFREE_AST_TIMEOUT_SECONDS"
 DEFAULT_MAX_FILE_SIZE_BYTES = 1_048_576
 
 
@@ -201,19 +204,47 @@ def validate_feature_transform_eligibility(
     }
 
 
+def resolve_ast_timeout(timeout: float | None = None) -> float:
+    """Resolve and validate the AST subprocess timeout in seconds."""
+    if timeout is None:
+        raw_env = os.environ.get(TIMEOUT_ENV_VAR)
+        if raw_env is not None and raw_env.strip():
+            try:
+                parsed = float(raw_env.strip())
+            except ValueError as exc:
+                raise TransformInputError(
+                    f"Invalid {TIMEOUT_ENV_VAR} value {raw_env!r}: expected positive number of seconds."
+                ) from exc
+            timeout = parsed
+        else:
+            timeout = DEFAULT_TIMEOUT_SECONDS
+
+    if (
+        isinstance(timeout, bool)
+        or not isinstance(timeout, (int, float))
+        or not math.isfinite(timeout)
+        or timeout <= 0
+    ):
+        raise TransformInputError(
+            f"AST transformation timeout must be a finite positive number of seconds, got {timeout!r}."
+        )
+    return float(timeout)
+
+
 def transform_source(
     source: str,
     *,
     file_path: str,
     flag_name: str,
     flag_value: bool,
-    timeout: float = DEFAULT_TIMEOUT_SECONDS,
+    timeout: float | None = None,
     node_executable: str = "node",
     helper_path: Path = AST_HELPER_PATH,
 ) -> dict[str, Any]:
     """Run the pinned recast+@babel/parser AST transformer on source text in-memory."""
     if not isinstance(flag_value, bool):
         raise TransformInputError("flag_value must be a boolean.")
+    effective_timeout = resolve_ast_timeout(timeout)
     if not helper_path.is_file():
         raise TransformExecutionError(
             f"AST helper script not found: {helper_path}"
@@ -229,25 +260,38 @@ def transform_source(
         ensure_ascii=False,
     )
 
+    helper_env = dict(os.environ)
+    helper_env["FLAGFREE_AST_TIMEOUT_MS"] = str(max(100, int(effective_timeout * 1000)))
+    helper_cwd = str(helper_path.parent) if helper_path.parent.is_dir() else None
+
     try:
         completed = subprocess.run(
             [node_executable, str(helper_path)],
             input=payload,
+            cwd=helper_cwd,
+            env=helper_env,
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=timeout,
+            timeout=effective_timeout,
             check=False,
             shell=False,
         )
     except FileNotFoundError as exc:
         raise TransformExecutionError(
-            f"Node.js executable {node_executable!r} not found."
+            f"Node.js executable {node_executable!r} not found on PATH."
         ) from exc
     except subprocess.TimeoutExpired as exc:
+        stderr_hint = (
+            exc.stderr.decode("utf-8", errors="replace").strip()
+            if isinstance(exc.stderr, bytes)
+            else str(exc.stderr or "").strip()
+        )
+        hint_suffix = f" Partial stderr: {stderr_hint}" if stderr_hint else ""
         raise TransformExecutionError(
-            f"AST transformation timed out after {timeout}s on {file_path}."
+            f"AST transformation timed out after {effective_timeout}s on {file_path!r} "
+            f"(helper={helper_path}). Failing closed; never proceeding to apply or archive.{hint_suffix}"
         ) from exc
     except OSError as exc:
         raise TransformExecutionError(
@@ -256,12 +300,23 @@ def transform_source(
 
     if completed.returncode != 0:
         detail = (completed.stderr or "").strip()
+        dep_hint = ""
+        if "ERR_MODULE_NOT_FOUND" in detail or "Cannot find package" in detail:
+            dep_hint = (
+                f" Ensure Node dependencies are installed via 'npm ci' inside {helper_path.parent}."
+            )
         raise TransformExecutionError(
-            f"AST helper failed for {file_path} with exit code {completed.returncode}: {detail}"
+            f"AST helper failed for {file_path} with exit code {completed.returncode}: {detail}{dep_hint}"
+        )
+
+    stdout_text = (completed.stdout or "").strip()
+    if not stdout_text:
+        raise TransformExecutionError(
+            f"AST helper produced empty stdout for {file_path}."
         )
 
     try:
-        result = json.loads(completed.stdout)
+        result = json.loads(stdout_text)
     except json.JSONDecodeError as exc:
         raise TransformExecutionError(
             f"AST helper returned invalid JSON for {file_path}: {exc}"
@@ -357,8 +412,10 @@ def build_transformation_plan(
     *,
     scan_report: Mapping[str, Any] | None = None,
     classification_report: Mapping[str, Any] | None = None,
+    timeout: float | None = None,
 ) -> dict[str, Any]:
     """Build a deterministic, approval-bound AST transformation plan without writing files."""
+    effective_timeout = resolve_ast_timeout(timeout)
     if not isinstance(inventory, Mapping):
         raise TransformInputError("inventory must be a JSON object.")
     if not isinstance(flag_name, str) or not flag_name.strip():
@@ -415,6 +472,7 @@ def build_transformation_plan(
             file_path=rel_path,
             flag_name=flag_name,
             flag_value=verified_state["retained_branch"],
+            timeout=effective_timeout,
         )
         if parser_info is None and isinstance(result.get("parser"), dict):
             parser_info = result["parser"]
@@ -464,6 +522,7 @@ def build_transformation_plan(
             file_path="probe.js",
             flag_name=flag_name,
             flag_value=verified_state["retained_branch"],
+            timeout=effective_timeout,
         )
         parser_info = probe["parser"]
 
@@ -526,6 +585,7 @@ def plan_directory_transformation(
     *,
     scan_report: Mapping[str, Any] | None = None,
     classification_report: Mapping[str, Any] | None = None,
+    timeout: float | None = None,
 ) -> dict[str, Any]:
     """Scan a directory of source files and build a transformation plan without edits."""
     source_files = _collect_source_files(root)
@@ -536,6 +596,7 @@ def plan_directory_transformation(
         base_commit,
         scan_report=scan_report,
         classification_report=classification_report,
+        timeout=timeout,
     )
 
 
@@ -702,6 +763,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--base-commit", required=True, metavar="COMMIT", help="Current Git base commit.")
     parser.add_argument("--scan-report", metavar="PATH", help="Optional scan-report.json path.")
     parser.add_argument("--classification", metavar="PATH", help="Optional classification report path.")
+    parser.add_argument(
+        "--timeout",
+        type=float,
+        metavar="SECONDS",
+        help=f"Per-file AST helper timeout in seconds (default: {DEFAULT_TIMEOUT_SECONDS}, or {TIMEOUT_ENV_VAR}).",
+    )
     parser.add_argument("--output", metavar="PATH", help="Optional path to save the transformation plan JSON.")
     return parser
 
@@ -730,6 +797,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             args.base_commit,
             scan_report=scan_report,
             classification_report=cls_report,
+            timeout=args.timeout,
         )
         saved_path: Path | None = None
         if args.output is not None:

@@ -338,6 +338,15 @@ def _validate_flag_entry(entry: Any, index: int) -> tuple[str, dict[str, Any]]:
                 raise PlanValidationError(
                     f"Unsafe REMOVE classification for {flag_name!r}: source reference evidence present ({ev.get('type')})."
                 )
+            if ev.get("type") == "project_environment_coverage":
+                if ev.get("complete") is not True:
+                    raise PlanValidationError(
+                        f"Unsafe REMOVE classification for {flag_name!r}: incomplete project-wide environment coverage."
+                    )
+                if ev.get("override_environments") or ev.get("code_ref_environments") or ev.get("missing_flag_environments"):
+                    raise PlanValidationError(
+                        f"Unsafe REMOVE classification for {flag_name!r}: cross-environment overrides, code_references, or missing environments present."
+                    )
 
     return flag_name, entry
 
@@ -357,6 +366,9 @@ def _validate_action_entry(
         "feature_id",
         "action_type",
         "cli_command_template",
+        "scope",
+        "affects_all_environments",
+        "project_wide_impact_notice",
         "reversible",
         "target_classification",
         "target",
@@ -389,6 +401,18 @@ def _validate_action_entry(
         raise PlanValidationError(
             f"Invalid cli_command_template for {flag_name!r}: expected {expected_cmd!r}."
         )
+    if action.get("scope") != "project_wide":
+        raise PlanValidationError(
+            f"Action for {flag_name!r} must declare scope='project_wide'."
+        )
+    if action.get("affects_all_environments") is not True:
+        raise PlanValidationError(
+            f"Action for {flag_name!r} must declare affects_all_environments=true."
+        )
+    _require_non_empty_str(
+        action.get("project_wide_impact_notice"),
+        f"actions[{index}].project_wide_impact_notice",
+    )
     if action["reversible"] is not True:
         raise PlanValidationError(
             f"Action for {flag_name!r} must mark reversible=true (via --unarchive)."

@@ -358,6 +358,89 @@ class TransformTests(unittest.TestCase):
             with self.assertRaises(transform.TransformRefusalError):
                 transform.verify_transformation_plan(weak, approval_digest=digest)
 
+    def test_refuses_sdk_alias_destructuring_and_wrapper_calls(self) -> None:
+        cases = (
+            (
+                "alias",
+                "export function f(flagsmith) {\n  const c = flagsmith;\n  if (c.hasFeature('promo_banner')) return 1;\n  return 0;\n}\n",
+            ),
+            (
+                "destructuring",
+                "export function f(flagsmith) {\n  const { hasFeature } = flagsmith;\n  if (hasFeature('promo_banner')) return 1;\n  return 0;\n}\n",
+            ),
+            (
+                "wrapper",
+                "export function f(flagsmith) {\n  if (helper(flagsmith, 'promo_banner')) return 1;\n  return 0;\n}\n",
+            ),
+        )
+        for label, src in cases:
+            with self.subTest(label=label):
+                with self.assertRaises(transform.TransformRefusalError):
+                    transform.transform_source(
+                        src,
+                        file_path="unsafe.js",
+                        flag_name="promo_banner",
+                        flag_value=True,
+                    )
+
+    def test_hanging_ast_helper_times_out_cleanly_and_excludes_agents_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            hanging_helper = tmp_dir / "hang_helper.mjs"
+            # Simulate a stalled stdin/parser helper process that refuses to exit
+            hanging_helper.write_text(
+                "setTimeout(() => {}, 60000);\nprocess.stdin.resume();\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(transform.TransformExecutionError) as ctx:
+                transform.transform_source(
+                    "export const ok = 1;\n",
+                    file_path="src/app.js",
+                    flag_name="promo_banner",
+                    flag_value=False,
+                    timeout=0.3,
+                    helper_path=hanging_helper,
+                )
+            self.assertIn("timed out", str(ctx.exception).lower())
+            self.assertIn("failing closed", str(ctx.exception).lower())
+
+            with self.assertRaises(transform.TransformInputError):
+                transform.resolve_ast_timeout(0)
+            with self.assertRaises(transform.TransformInputError):
+                transform.resolve_ast_timeout(-1.5)
+
+            # Verify .agents/ skill files are never treated as target application code
+            app_root = tmp_dir / "target_app"
+            (app_root / ".agents" / "skills" / "flagfree" / "scripts").mkdir(parents=True)
+            (app_root / ".agents" / "skills" / "flagfree" / "scripts" / "ast_transform.mjs").write_text(
+                "// internal skill script\n", encoding="utf-8"
+            )
+            (app_root / "src").mkdir()
+            (app_root / "src" / "app.js").write_text("export const x = 1;\n", encoding="utf-8")
+            collected = transform._collect_source_files(app_root)
+            self.assertEqual(list(collected.keys()), ["src/app.js"])
+
+            # Verify ast_transform.mjs internal watchdog also terminates if stdin hangs unclosed
+            proc = transform.subprocess.Popen(
+                ["node", str(transform.AST_HELPER_PATH)],
+                stdin=transform.subprocess.PIPE,
+                stdout=transform.subprocess.PIPE,
+                stderr=transform.subprocess.PIPE,
+                env={**transform.os.environ, "FLAGFREE_AST_TIMEOUT_MS": "250"},
+            )
+            try:
+                rc = proc.wait(timeout=5)
+                stderr_bytes = proc.stderr.read() if proc.stderr else b""
+            finally:
+                if proc.stdin:
+                    proc.stdin.close()
+                if proc.stdout:
+                    proc.stdout.close()
+                if proc.stderr:
+                    proc.stderr.close()
+            self.assertEqual(rc, 124)
+            self.assertIn(b"timed out", stderr_bytes.lower())
+
 
 if __name__ == "__main__":
     unittest.main()

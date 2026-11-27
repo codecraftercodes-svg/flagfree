@@ -12,7 +12,7 @@ python demo/measure_run.py
 
 | Metric | Source | Availability |
 | :--- | :--- | :--- |
-| Agent / model name | Active conversation setting (`Gemini 4 Hydrogen (High)`) or `standalone-python-cli` | Recorded explicitly |
+| Agent / model name | Active IDE/CLI model setting (when supplied) or `standalone-python-cli` | Recorded explicitly |
 | Input / Output / Cached tokens | LLM provider API telemetry | **Not exposed** by Antigravity IDE/CLI to local scripts (`null`) |
 | Tool / CLI calls (`flagsmith`, `gh`, `git`, `node`) | `MockProviders.cli_calls` + subprocess execution | Measured directly |
 | Wall-clock run time (seconds) | `time.perf_counter()` around `run_integrated_demo()` | Measured directly |

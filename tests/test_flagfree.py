@@ -80,6 +80,7 @@ class FlagFreeOrchestratorTests(unittest.TestCase):
             stat = flagfree.workflow_status(state_dir=state)
             self.assertTrue(stat["artifacts"]["transform_plan"])
             self.assertTrue(stat["audit_chain"]["checkpoint_verified"])
+            self.assertNotIn("--skip-transform", flagfree.build_parser().format_help())
 
     def test_resume_rejects_reused_transformation_approval_for_archival(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -131,6 +132,9 @@ class FlagFreeOrchestratorTests(unittest.TestCase):
                     "feature_id": 305010,
                     "action_type": "archive_flagsmith_feature",
                     "cli_command_template": "flagsmith feature update legacy_promo --archive",
+                    "scope": "project_wide",
+                    "affects_all_environments": True,
+                    "project_wide_impact_notice": "Archival is project-wide across all environments.",
                     "reversible": True,
                     "target_classification": "REMOVE",
                     "target": target,

@@ -379,6 +379,15 @@ def build_cleanup_plan(
                     "feature_id": feature_id,
                     "action_type": "archive_flagsmith_feature",
                     "cli_command_template": f"flagsmith feature update {flag_entry['flag_name']} --archive",
+                    "scope": "project_wide",
+                    "affects_all_environments": True,
+                    "project_wide_impact_notice": (
+                        f"Archival is a Flagsmith project-level operation and affects EVERY "
+                        f"environment in project '{validated_target['project']['name']}' "
+                        f"(id={validated_target['project']['id']}), not only active "
+                        f"environment '{validated_target['environment']['name']}' "
+                        f"(id={validated_target['environment']['id']})."
+                    ),
                     "reversible": True,
                     "target_classification": "REMOVE",
                     "target": copy.deepcopy(validated_target),
@@ -395,9 +404,9 @@ def build_cleanup_plan(
                     "code_edits": [],
                     "description": (
                         f"Archive Flagsmith project feature '{flag_entry['flag_name']}' "
-                        f"(id={feature_id}) in project '{validated_target['project']['name']}' "
-                        f"(id={validated_target['project']['id']}) after PR merge and "
-                        "separate post-merge archival approval."
+                        f"(id={feature_id}) across ALL environments of project "
+                        f"'{validated_target['project']['name']}' (id={validated_target['project']['id']}) "
+                        "after PR merge and separate post-merge archival approval."
                     ),
                 }
             )

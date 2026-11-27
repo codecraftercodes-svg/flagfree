@@ -81,6 +81,9 @@
       "feature_id": 305008,
       "action_type": "archive_flagsmith_feature",
       "cli_command_template": "flagsmith feature update legacy_promo_banner --archive",
+      "scope": "project_wide",
+      "affects_all_environments": true,
+      "project_wide_impact_notice": "Archival is a Flagsmith project-level operation and affects EVERY environment in project 'Toggle Wars' (id=56426), not only active environment 'Development' (id=120700).",
       "reversible": true,
       "target_classification": "REMOVE",
       "target": {

@@ -32,8 +32,10 @@ Thumbs.db
 # Generated local Flagsmith inventory
 inventory.json
 scan-report.json
+classification-report.json
 flagfree-audit.jsonl
 flagfree-audit.checkpoint.json
+.flagfree-state/
 
 # Node AST engine dependencies
 node_modules/
